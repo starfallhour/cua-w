@@ -1,0 +1,749 @@
+mod config;
+mod diff;
+mod llm;
+mod mcp;
+mod png_enc;
+mod win32;
+
+use crate::config::{check_step_safety, load_config, project_root, redact_text, CuaConfig};
+use crate::diff::{compute_uia_diff, prune_uia_tree};
+use crate::llm::{call_llm_vision, check_llm_models};
+use serde_json::{json, Value};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub struct RunOpts {
+    pub goal: String,
+    pub app: Option<String>,
+    pub model: Option<String>,
+    pub max_steps: Option<usize>,
+    pub vision: Option<String>,
+    pub dry_run: bool,
+    pub ignore_safety_keywords: bool,
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn exec_health_json(cfg: &CuaConfig, model_override: Option<&str>) -> (bool, Value) {
+    let t0 = Instant::now();
+    let wins = win32::list_windows();
+    let win32_ms = t0.elapsed().as_millis() as u64;
+    let target_model = model_override.unwrap_or(&cfg.model);
+    let (llm_ok, model_count, model_avail, llm_err) =
+        match check_llm_models(cfg, target_model) {
+            Ok((cnt, avail)) => (true, cnt, avail, String::new()),
+            Err(e) => (false, 0, false, e),
+        };
+    let val = json!({
+        "engine": "rust-native-win32",
+        "version": "0.1.0",
+        "win32_ok": true,
+        "visible_windows": wins.len(),
+        "win32_enum_ms": win32_ms,
+        "llm_ok": llm_ok,
+        "llm_model_count": model_count,
+        "model": target_model,
+        "target_model_available": model_avail,
+        "llm_error": llm_err,
+        "efficiency": cfg.efficiency,
+    });
+    (llm_ok, val)
+}
+
+pub fn exec_apps_json() -> Value {
+    let t0 = Instant::now();
+    let wins = win32::list_windows();
+    json!({
+        "ok": true,
+        "elapsed_ms": t0.elapsed().as_millis() as u64,
+        "count": wins.len(),
+        "windows": wins
+    })
+}
+
+pub fn exec_state_json(
+    cfg: &CuaConfig,
+    app: &str,
+    max_chars_override: Option<usize>,
+    raw_tree: bool,
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let win = win32::resolve_target_window(app, None)?;
+    let t_cap = Instant::now();
+    let (png, w, h) = win32::capture_window_png(win.hwnd)?;
+    let cap_ms = t_cap.elapsed().as_millis() as u64;
+
+    let shots_dir = PathBuf::from(&cfg.shots_dir);
+    let _ = fs::create_dir_all(&shots_dir);
+    let img_path = shots_dir.join(format!("state_{}.png", unix_ts()));
+    let _ = fs::write(&img_path, &png);
+
+    let t_uia = Instant::now();
+    let uia = win32::walk_uia_tree(win.hwnd, win.rect, 1500)
+        .unwrap_or_else(|_| win32::UiaSnapshot {
+            tree_text: String::new(),
+            element_centers: Default::default(),
+            element_screen_pts: Default::default(),
+            node_count: 0,
+        });
+    let uia_ms = t_uia.elapsed().as_millis() as u64;
+
+    let max_chars = max_chars_override.unwrap_or(cfg.efficiency.ui_tree_max_chars);
+    let clean_raw = redact_text(&uia.tree_text);
+    let (tree_out, stats) = if !raw_tree && cfg.efficiency.prune_uia_tree {
+        prune_uia_tree(&clean_raw, max_chars)
+    } else {
+        let mut s = clean_raw.clone();
+        if s.len() > max_chars {
+            let mut end = max_chars;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+        }
+        let st = diff::PruneStats {
+            raw_chars: clean_raw.len(),
+            pruned_chars: s.len(),
+            saved_pct: 0,
+        };
+        (s, st)
+    };
+
+    Ok(json!({
+        "ok": true,
+        "app": app,
+        "window": win,
+        "image_path": img_path.to_string_lossy(),
+        "image_size": [w, h],
+        "png_bytes": png.len(),
+        "uia_nodes": uia.node_count,
+        "uia_stats": stats,
+        "timing_ms": {
+            "capture": cap_ms,
+            "uia_walk": uia_ms,
+            "total": t0.elapsed().as_millis() as u64
+        },
+        "ui_tree": tree_out
+    }))
+}
+
+fn normalize_steps(decision: &Value, max_batch: usize) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    if let Some(arr) = decision.get("steps").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(max_batch) {
+            if let Some(tool) = item.get("tool").and_then(|v| v.as_str()) {
+                if !tool.eq_ignore_ascii_case("none") {
+                    let args = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    out.push((tool.to_string(), args));
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(tool) = decision.get("tool").and_then(|v| v.as_str()) {
+        if !tool.eq_ignore_ascii_case("none") {
+            let args = decision.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            out.push((tool.to_string(), args));
+        }
+    }
+    out
+}
+
+pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
+    let app = opts.app.unwrap_or_else(|| cfg.default_app.clone());
+    let model = opts.model.unwrap_or_else(|| cfg.model.clone());
+    let max_steps = opts.max_steps.unwrap_or(cfg.max_steps);
+    let vision_mode = opts
+        .vision
+        .unwrap_or_else(|| cfg.efficiency.vision_mode.clone())
+        .to_lowercase();
+    let max_batch = if cfg.efficiency.enable_action_batching {
+        cfg.efficiency.max_batch_steps
+    } else {
+        1
+    };
+
+    let prompt_path = project_root().join(&cfg.system_prompt_file);
+    let system_prompt = fs::read_to_string(&prompt_path)
+        .unwrap_or_else(|_| "You are a Windows native CUA. Return compact JSON with status, thought, steps.".to_string());
+
+    let run_id = format!("run_{}", unix_ts());
+    let run_dir = PathBuf::from(&cfg.shots_dir).join(&run_id);
+    let _ = fs::create_dir_all(&run_dir);
+    let trace_path = run_dir.join("trace.jsonl");
+
+    let mut models_to_try = vec![model.clone()];
+    for m in &cfg.fallback_models {
+        if m != &model {
+            models_to_try.push(m.clone());
+        }
+    }
+
+    let win = match win32::resolve_target_window(&app, None) {
+        Ok(w) => w,
+        Err(e) => {
+            return (
+                1,
+                json!({"run_id": run_id, "status": "error", "summary": e}),
+            );
+        }
+    };
+
+    let mut history: Vec<Value> = Vec::new();
+    let mut prev_pruned_ui = String::new();
+    let mut last_action_ts = Instant::now();
+    let mut force_vision_next = true;
+    let mut total_actions = 0usize;
+    let mut images_sent = 0usize;
+    let mut images_skipped = 0usize;
+    let mut final_status = "max_steps_reached".to_string();
+    let mut final_summary = format!("Reached max_steps={max_steps} without completion.");
+
+    for turn in 1..=max_steps {
+        let active_win = win32::resolve_active_target(&win);
+        let uia = win32::walk_uia_tree(active_win.hwnd, active_win.rect, 1500).unwrap_or_else(|_| {
+            win32::UiaSnapshot {
+                tree_text: String::new(),
+                element_centers: Default::default(),
+                element_screen_pts: Default::default(),
+                node_count: 0,
+            }
+        });
+        let raw_ui = redact_text(&uia.tree_text);
+
+        if !opts.ignore_safety_keywords {
+            let low_ui = raw_ui.to_lowercase();
+            if let Some(kw) = cfg
+                .safety_stop_keywords
+                .iter()
+                .find(|k| !k.is_empty() && low_ui.contains(&k.to_lowercase()))
+            {
+                final_status = "need_human".to_string();
+                final_summary = format!("Safety stop triggered at turn {turn}: detected '{kw}' in UI tree.");
+                break;
+            }
+        }
+
+        let (pruned_ui, uia_stats) = if cfg.efficiency.prune_uia_tree {
+            prune_uia_tree(&raw_ui, cfg.efficiency.ui_tree_max_chars)
+        } else {
+            let mut s = raw_ui.clone();
+            if s.len() > cfg.efficiency.ui_tree_max_chars {
+                s.truncate(cfg.efficiency.ui_tree_max_chars);
+            }
+            (
+                s,
+                diff::PruneStats {
+                    raw_chars: raw_ui.len(),
+                    pruned_chars: raw_ui.len(),
+                    saved_pct: 0,
+                },
+            )
+        };
+
+        let (ui_payload, changed_ratio, used_diff) =
+            if cfg.efficiency.diff_mode && !prev_pruned_ui.is_empty() {
+                compute_uia_diff(&prev_pruned_ui, &pruned_ui, cfg.efficiency.diff_unchanged_threshold)
+            } else {
+                (pruned_ui.clone(), 1.0, false)
+            };
+        prev_pruned_ui = pruned_ui.clone();
+
+        let send_img = match vision_mode.as_str() {
+            "always" => true,
+            "never" => false,
+            _ => force_vision_next || pruned_ui.len() < cfg.efficiency.min_uia_chars_for_text_only,
+        };
+        force_vision_next = false;
+
+        let png_opt = if send_img {
+            match win32::capture_window_png(active_win.hwnd) {
+                Ok((png, _, _)) => {
+                    let img_file = run_dir.join(format!("turn_{turn:02}.png"));
+                    let _ = fs::write(&img_file, &png);
+                    images_sent += 1;
+                    Some(png)
+                }
+                Err(_) => {
+                    images_skipped += 1;
+                    None
+                }
+            }
+        } else {
+            images_skipped += 1;
+            None
+        };
+
+        let elapsed_ms = if turn > 1 {
+            last_action_ts.elapsed().as_millis() as u64
+        } else {
+            0
+        };
+        let recent_hist: Vec<&Value> = history.iter().rev().take(5).rev().collect();
+        let user_msg = format!(
+            "Goal: {}\nTarget app: {} | Active window: \"{}\"\nTurn: {}/{} | elapsed_ms={} | ui_changed_ratio={} | image_attached={}\nRecent history: {}\n\nUI Tree ({}):\n{}",
+            opts.goal,
+            app,
+            active_win.title,
+            turn,
+            max_steps,
+            elapsed_ms,
+            changed_ratio,
+            png_opt.is_some(),
+            serde_json::to_string(&recent_hist).unwrap_or_default(),
+            if used_diff { "diff" } else { "pruned" },
+            ui_payload
+        );
+
+        let mut decision_opt: Option<(Value, String, u64)> = None;
+        let mut last_err = String::new();
+        for cand in &models_to_try {
+            match call_llm_vision(cfg, cand, &system_prompt, &user_msg, png_opt.as_deref()) {
+                Ok((dec, _, ms)) => {
+                    decision_opt = Some((dec, cand.clone(), ms));
+                    break;
+                }
+                Err(e) => last_err = format!("{cand}: {e}"),
+            }
+        }
+        let Some((decision, used_model, llm_ms)) = decision_opt else {
+            final_status = "error".to_string();
+            final_summary = format!("All vision models failed: {last_err}");
+            break;
+        };
+
+        let status = decision
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("error")
+            .to_lowercase();
+        let thought = redact_text(decision.get("thought").and_then(|v| v.as_str()).unwrap_or(""));
+        let need_vision = decision
+            .get("need_vision")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let steps = normalize_steps(&decision, max_batch);
+
+        if opts.dry_run {
+            final_status = "dry_run".to_string();
+            final_summary = format!("Planned turn 1 ({} steps): {thought}", steps.len());
+            append_trace(
+                &trace_path,
+                &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "dry_run": true, "steps": steps, "uia_stats": uia_stats}),
+            );
+            break;
+        }
+
+        if matches!(status.as_str(), "done" | "need_human" | "error") {
+            final_status = status;
+            final_summary = redact_text(
+                decision
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&thought),
+            );
+            append_trace(
+                &trace_path,
+                &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "status": final_status, "summary": final_summary}),
+            );
+            break;
+        }
+
+        if need_vision && steps.is_empty() {
+            force_vision_next = true;
+            continue;
+        }
+
+        let mut exec_results: Vec<Value> = Vec::new();
+        let mut blocked: Option<String> = None;
+        for (idx, (st_tool, st_args)) in steps.iter().enumerate() {
+            if let Some(reason) = check_step_safety(st_tool, st_args, cfg) {
+                blocked = Some(reason);
+                break;
+            }
+            let step_res = execute_native_step(
+                active_win.hwnd,
+                st_tool,
+                st_args,
+                &uia.element_centers,
+                &uia.element_screen_pts,
+                cfg.step_delay_s,
+            );
+            total_actions += 1;
+            match step_res {
+                Ok(()) => {
+                    exec_results.push(json!({"tool": st_tool, "ok": true}));
+                    if matches!(
+                        st_tool.to_lowercase().as_str(),
+                        "open_url" | "click" | "double_click" | "perform_action"
+                    ) {
+                        force_vision_next = true;
+                    }
+                }
+                Err(err_msg) => {
+                    exec_results.push(json!({"tool": st_tool, "ok": false, "error": err_msg}));
+                    force_vision_next = true;
+                    break;
+                }
+            }
+            if idx + 1 < steps.len() {
+                thread::sleep(Duration::from_secs_f64(cfg.batch_step_delay_s.max(0.05)));
+            }
+        }
+
+        if let Some(reason) = blocked {
+            final_status = "need_human".to_string();
+            final_summary = format!("Safety gate blocked step at turn {turn}: {reason}");
+            append_trace(&trace_path, &json!({"turn": turn, "blocked": reason}));
+            break;
+        }
+
+        last_action_ts = Instant::now();
+        thread::sleep(Duration::from_secs_f64(cfg.step_delay_s.max(0.1)));
+        history.push(json!({"turn": turn, "thought": thought, "results": exec_results}));
+        append_trace(
+            &trace_path,
+            &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "image_sent": png_opt.is_some(), "used_diff": used_diff, "uia_stats": uia_stats, "results": exec_results}),
+        );
+    }
+
+    let code = match final_status.as_str() {
+        "done" | "dry_run" => 0,
+        "need_human" => 2,
+        _ => 1,
+    };
+    let out = json!({
+        "engine": "rust-native-win32",
+        "run_id": run_id,
+        "status": final_status,
+        "app": app,
+        "llm_turns": history.len(),
+        "actions_executed": total_actions,
+        "images_sent": images_sent,
+        "images_skipped": images_skipped,
+        "summary": final_summary,
+        "trace_path": trace_path.to_string_lossy()
+    });
+    (code, out)
+}
+
+fn execute_native_step(
+    hwnd: isize,
+    tool: &str,
+    args: &Value,
+    element_centers: &std::collections::HashMap<String, (f64, f64)>,
+    element_screen_pts: &std::collections::HashMap<String, (i32, i32)>,
+    default_wait_s: f64,
+) -> Result<(), String> {
+    match tool.to_lowercase().as_str() {
+        "click" | "perform_action" | "double_click" => {
+            let right = args.get("button").and_then(|v| v.as_str()) == Some("right");
+            let is_double = tool.eq_ignore_ascii_case("double_click")
+                || args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(eid) = args.get("element_id").and_then(|v| v.as_str()) {
+                if let Some(&(px, py)) = element_screen_pts.get(eid) {
+                    win32::click_screen_pt(hwnd, px, py, right)?;
+                    if is_double {
+                        thread::sleep(Duration::from_millis(45));
+                        win32::click_screen_pt(hwnd, px, py, right)?;
+                    }
+                    return Ok(());
+                }
+                // Fallback if model put "x,y" inside element_id
+                let parts: Vec<&str> = eid.split(',').collect();
+                if parts.len() == 2 {
+                    if let (Ok(x), Ok(y)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
+                        win32::click_normalized(hwnd, x, y, right)?;
+                        if is_double {
+                            thread::sleep(Duration::from_millis(45));
+                            win32::click_normalized(hwnd, x, y, right)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                if let Some(&(x, y)) = element_centers.get(eid) {
+                    win32::click_normalized(hwnd, x, y, right)?;
+                    if is_double {
+                        thread::sleep(Duration::from_millis(45));
+                        win32::click_normalized(hwnd, x, y, right)?;
+                    }
+                    return Ok(());
+                }
+                if let (Some(x), Some(y)) = (
+                    args.get("x").and_then(|v| v.as_f64()),
+                    args.get("y").and_then(|v| v.as_f64()),
+                ) {
+                    win32::click_normalized(hwnd, x, y, right)?;
+                    if is_double {
+                        thread::sleep(Duration::from_millis(45));
+                        win32::click_normalized(hwnd, x, y, right)?;
+                    }
+                    return Ok(());
+                }
+                return Err(format!("element_id '{eid}' not in current UIA tree; pass normalized (x,y) coordinates"));
+            }
+            if let (Some(x), Some(y)) = (
+                args.get("x").and_then(|v| v.as_f64()),
+                args.get("y").and_then(|v| v.as_f64()),
+            ) {
+                win32::click_normalized(hwnd, x, y, right)?;
+                if is_double {
+                    thread::sleep(Duration::from_millis(45));
+                    win32::click_normalized(hwnd, x, y, right)?;
+                }
+                return Ok(());
+            }
+            Err("click requires element_id or (x,y)".to_string())
+        }
+        "type_text" | "set_value" => {
+            if let Some(txt) = args
+                .get("text")
+                .or_else(|| args.get("value"))
+                .and_then(|v| v.as_str())
+            {
+                let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                // Try lock-screen-proof COM ValuePattern::SetValue first when clearing/setting value
+                if (clear || tool.eq_ignore_ascii_case("set_value")) && win32::uia_set_value_focused(txt).is_ok() {
+                    return Ok(());
+                }
+                if clear {
+                    let _ = win32::press_key_combo(hwnd, &["ctrl".to_string()], "a");
+                    thread::sleep(Duration::from_millis(40));
+                    let _ = win32::press_key_combo(hwnd, &[], "backspace");
+                    thread::sleep(Duration::from_millis(40));
+                }
+                win32::type_unicode_text(hwnd, txt);
+                Ok(())
+            } else {
+                Err("type_text requires 'text' or 'value'".to_string())
+            }
+        }
+        "press_key" => {
+            let mut mods = Vec::new();
+            if let Some(arr) = args.get("modifiers").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        mods.push(s.to_string());
+                    }
+                }
+            }
+            let key = args
+                .get("key")
+                .or_else(|| args.get("keys"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            win32::press_key_combo(hwnd, &mods, key)
+        }
+        "scroll" => {
+            let delta = args
+                .get("delta")
+                .or_else(|| args.get("amount"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-3) as i32;
+            let x = args.get("x").and_then(|v| v.as_f64());
+            let y = args.get("y").and_then(|v| v.as_f64());
+            win32::scroll_wheel(hwnd, delta, x, y);
+            Ok(())
+        }
+        "restore_window" => {
+            win32::restore_and_focus(hwnd);
+            Ok(())
+        }
+        "open_url" => {
+            if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+                win32::open_url_in_browser(hwnd, url)
+            } else {
+                Err("open_url requires 'url'".to_string())
+            }
+        }
+        "wait" => {
+            let secs = args
+                .get("seconds")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(default_wait_s)
+                .clamp(0.1, 10.0);
+            thread::sleep(Duration::from_secs_f64(secs));
+            Ok(())
+        }
+        other => Err(format!("unknown tool '{other}'")),
+    }
+}
+
+fn append_trace(path: &Path, entry: &Value) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{entry}");
+    }
+}
+
+fn main() {
+    win32::init_dpi_awareness();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut config_path: Option<PathBuf> = None;
+    let mut model_override: Option<String> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--config" if idx + 1 < args.len() => {
+                config_path = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--model" if idx + 1 < args.len() => {
+                model_override = Some(args[idx + 1].clone());
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+
+    let cfg = match load_config(config_path.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Config error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let cmd = args.get(idx).map(|s| s.as_str()).unwrap_or("health");
+    let sub_args = if idx < args.len() { &args[idx + 1..] } else { &[] };
+
+    let exit_code = match cmd {
+        "health" => {
+            let (ok, val) = exec_health_json(&cfg, model_override.as_deref());
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            if ok { 0 } else { 1 }
+        }
+        "apps" => {
+            let val = exec_apps_json();
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            0
+        }
+        "state" => {
+            let mut app = cfg.default_app.clone();
+            let mut max_chars = None;
+            let mut raw_tree = false;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--app" if i + 1 < sub_args.len() => { app = sub_args[i + 1].clone(); i += 2; }
+                    "--max-chars" if i + 1 < sub_args.len() => { max_chars = sub_args[i + 1].parse().ok(); i += 2; }
+                    "--raw-tree" => { raw_tree = true; i += 1; }
+                    _ => i += 1,
+                }
+            }
+            match exec_state_json(&cfg, &app, max_chars, raw_tree) {
+                Ok(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        "run" => {
+            let mut goal = String::new();
+            let mut app = None;
+            let mut max_steps = None;
+            let mut vision = None;
+            let mut dry_run = false;
+            let mut ignore_safety = false;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--goal" if i + 1 < sub_args.len() => { goal = sub_args[i + 1].clone(); i += 2; }
+                    "--app" if i + 1 < sub_args.len() => { app = Some(sub_args[i + 1].clone()); i += 2; }
+                    "--max-steps" if i + 1 < sub_args.len() => { max_steps = sub_args[i + 1].parse().ok(); i += 2; }
+                    "--vision" if i + 1 < sub_args.len() => { vision = Some(sub_args[i + 1].clone()); i += 2; }
+                    "--dry-run" => { dry_run = true; i += 1; }
+                    "--ignore-safety-keywords" => { ignore_safety = true; i += 1; }
+                    _ => i += 1,
+                }
+            }
+            if goal.is_empty() {
+                eprintln!("Missing required --goal");
+                1
+            } else {
+                let (code, val) = exec_run_task(
+                    &cfg,
+                    RunOpts {
+                        goal,
+                        app,
+                        model: model_override,
+                        max_steps,
+                        vision,
+                        dry_run,
+                        ignore_safety_keywords: ignore_safety,
+                    },
+                );
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                code
+            }
+        }
+        "mcp" => mcp::serve_stdio(&cfg),
+        _ => {
+            eprintln!("Usage: cua [--config PATH] [--model ID] <health|apps|state|run|mcp> [args...]");
+            1
+        }
+    };
+    std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prune_and_diff() {
+        let mut lines = vec![
+            "Window \"Microsoft Edge\"".to_string(),
+            "  Group".to_string(),
+            "  Pane".to_string(),
+            "  [e1] Button \"Submit\" (50.0,20.0)".to_string(),
+            "  [e1] Button \"Submit\" (50.0,20.0)".to_string(),
+        ];
+        for i in 2..=15 {
+            lines.push(format!("  [e{i}] Link \"Item {i}\" (30.0,{}.0)", i * 5));
+        }
+        let raw = lines.join("\n");
+        let (pruned, stats) = prune_uia_tree(&raw, 4000);
+        assert!(pruned.contains("Submit"));
+        assert!(!pruned.contains("\nGroup\n"));
+        assert!(stats.saved_pct > 5);
+
+        let updated = pruned.replace("Item 10", "Item 10 (Active)");
+        let (diff_txt, ratio, used) = compute_uia_diff(&pruned, &updated, 0.50);
+        assert!(used);
+        assert!(ratio < 0.25);
+        assert!(diff_txt.contains("+ [e10] Link \"Item 10 (Active)\""));
+    }
+
+    #[test]
+    fn test_safety_gate() {
+        let cfg = load_config(Some(&project_root().join("config.example.json"))).unwrap();
+        assert!(check_step_safety("press_key", &json!({"key": "r", "modifiers": ["win"]}), &cfg).is_some());
+        assert!(check_step_safety("press_key", &json!({"key": "F4", "modifiers": ["Alt"]}), &cfg).is_some());
+        assert!(check_step_safety("open_app", &json!({"app": "1Password"}), &cfg).is_some());
+        assert!(check_step_safety("press_key", &json!({"key": "l", "modifiers": ["ctrl"]}), &cfg).is_none());
+    }
+
+    #[test]
+    fn test_png_and_base64() {
+        let bgra = vec![255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        let png = png_enc::encode_bgra_to_png(&bgra, 2, 2);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let b64 = png_enc::base64_encode(b"cua");
+        assert_eq!(b64, "Y3Vh");
+    }
+}

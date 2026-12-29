@@ -1,0 +1,56 @@
+{
+  "api_base_url": "http://127.0.0.1:8080/v1",
+  "caller_keys_path": "",
+  "caller_key_name": "",
+  "model": "gpt-4o-mini",
+  "fallback_models": [],
+  "temperature": 0.1,
+  "max_tokens": 512,
+  "http_timeout_s": 30,
+  "default_app": "Microsoft Edge",
+  "max_steps": 15,
+  "step_delay_s": 0.5,
+  "batch_step_delay_s": 0.12,
+  "shots_dir": "",
+  "efficiency": {
+    "vision_mode": "auto",
+    "min_uia_chars_for_text_only": 300,
+    "prune_uia_tree": true,
+    "ui_tree_max_chars": 9000,
+    "diff_mode": true,
+    "diff_unchanged_threshold": 0.55,
+    "enable_action_batching": true,
+    "max_batch_steps": 6
+  },
+  "include_screenshot": true,
+  "system_prompt_file": "prompts/system_prompt.md",
+  "safety_stop_keywords": [
+    "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "two-factor",
+    "2fa",
+    "verify you are human",
+    "security check"
+  ],
+  "blocked_hotkeys": [
+    "win+r",
+    "win+x",
+    "win+l",
+    "alt+f4",
+    "ctrl+alt+del",
+    "ctrl+alt+delete",
+    "ctrl+shift+esc",
+    "shift+del",
+    "shift+delete"
+  ],
+  "blocked_apps": [
+    "1password",
+    "bitwarden",
+    "keepass",
+    "lastpass",
+    "regedit",
+    "taskmgr",
+    "credential manager"
+  ]
+}

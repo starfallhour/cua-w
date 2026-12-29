@@ -1,0 +1,19 @@
+[package]
+name = "cua-w"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Tiny native Rust Windows CUA engine (Win32 UIA + PrintWindow + SendInput + OpenAI-compatible Vision + stdio MCP)"
+keywords = ["windows", "cua", "computer-use", "mcp", "uiautomation"]
+categories = ["command-line-utilities", "os::windows-apis"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+miniz_oxide = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
