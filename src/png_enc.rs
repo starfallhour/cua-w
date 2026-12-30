@@ -2,22 +2,32 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 
 /// Minimal zero-C PNG encoder (8-bit RGB) from top-down BGRA pixel buffer.
 /// Uses fast compression level 1 for minimal latency (~8-15 ms on 1080p).
-pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
+pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("Invalid PNG dimensions: {width}x{height}"));
+    }
     let w = width as usize;
     let h = height as usize;
+    let expected = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("PNG dimensions overflow: {width}x{height}"))?;
+    if bgra.len() < expected {
+        return Err(format!(
+            "BGRA buffer too small for {width}x{height}: got {} bytes, need {expected}",
+            bgra.len()
+        ));
+    }
+
     let mut raw = Vec::with_capacity(h * (1 + w * 3));
     for y in 0..h {
         raw.push(0u8); // Filter type 0 (None)
         let row_off = y * w * 4;
         for x in 0..w {
             let idx = row_off + x * 4;
-            if idx + 2 < bgra.len() {
-                raw.push(bgra[idx + 2]); // R
-                raw.push(bgra[idx + 1]); // G
-                raw.push(bgra[idx]);     // B
-            } else {
-                raw.extend_from_slice(&[0, 0, 0]);
-            }
+            raw.push(bgra[idx + 2]); // R
+            raw.push(bgra[idx + 1]); // G
+            raw.push(bgra[idx]); // B
         }
     }
 
@@ -26,18 +36,18 @@ pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + compressed.len());
     out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
 
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(2); // color type: Truecolor RGB
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type: Truecolor RGB
+    ihdr[10] = 0; // compression
+    ihdr[11] = 0; // filter
+    ihdr[12] = 0; // interlace
     write_chunk(&mut out, b"IHDR", &ihdr);
     write_chunk(&mut out, b"IDAT", &compressed);
     write_chunk(&mut out, b"IEND", &[]);
-    out
+    Ok(out)
 }
 
 fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

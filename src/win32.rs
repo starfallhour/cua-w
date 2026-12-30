@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -175,6 +176,8 @@ extern "system" {
     fn GetCurrentThreadId() -> DWORD;
     fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
+    fn LoadLibraryA(lpLibFileName: *const u8) -> HANDLE;
+    fn GetProcAddress(hModule: HANDLE, lpProcName: *const u8) -> *const c_void;
     fn QueryFullProcessImageNameW(
         hProcess: HANDLE,
         dwFlags: DWORD,
@@ -201,6 +204,68 @@ extern "system" {
     fn SysAllocStringLen(strIn: *const u16, ui: u32) -> BSTR;
     fn SysFreeString(bstrString: BSTR);
     fn SysStringLen(pbstr: BSTR) -> u32;
+}
+
+type DwmGetWindowAttributeFn = unsafe extern "system" fn(
+    hwnd: HWND,
+    dwAttribute: DWORD,
+    pvAttribute: *mut c_void,
+    cbAttribute: DWORD,
+) -> HRESULT;
+
+fn dwm_get_window_attribute_fn() -> Option<DwmGetWindowAttributeFn> {
+    static FN: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let hmod = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        if hmod == 0 {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, b"DwmGetWindowAttribute\0".as_ptr());
+        if proc.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*const c_void, DwmGetWindowAttributeFn>(proc))
+    })
+}
+
+struct CoInitGuard {
+    should_uninit: bool,
+}
+
+impl CoInitGuard {
+    unsafe fn init_mta() -> Self {
+        let hr = CoInitializeEx(null_mut(), 0);
+        Self {
+            should_uninit: hr == 0 || hr == 1,
+        }
+    }
+}
+
+impl Drop for CoInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    const DWMWA_CLOAKED: DWORD = 14;
+    let Some(f) = dwm_get_window_attribute_fn() else {
+        return false;
+    };
+    let mut cloaked: DWORD = 0;
+    unsafe {
+        let hr = f(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut DWORD) as *mut c_void,
+            size_of::<DWORD>() as DWORD,
+        );
+        hr >= 0 && cloaked != 0
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -232,22 +297,22 @@ fn process_name_from_pid(pid: u32) -> String {
 }
 
 extern "system" fn enum_windows_cb(hwnd: HWND, lparam: isize) -> BOOL {
-    unsafe {
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
+    let _ = std::panic::catch_unwind(|| unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || is_window_cloaked(hwnd) {
+            return;
         }
         let mut title_buf = [0u16; 512];
         let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
         if tlen <= 0 {
-            return 1;
+            return;
         }
         let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect) == 0 {
-            return 1;
+            return;
         }
         if (rect.right - rect.left) < 40 || (rect.bottom - rect.top) < 30 {
-            return 1;
+            return;
         }
         let mut pid: DWORD = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -260,8 +325,8 @@ extern "system" fn enum_windows_cb(hwnd: HWND, lparam: isize) -> BOOL {
             title,
             rect,
         });
-        1
-    }
+    });
+    1
 }
 
 pub fn list_windows() -> Vec<WindowInfo> {
@@ -453,16 +518,28 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
             return Err("GetDC(0) failed".to_string());
         }
         let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem == 0 {
+            ReleaseDC(0, hdc_screen);
+            return Err("CreateCompatibleDC failed".to_string());
+        }
         let hbm = CreateCompatibleBitmap(hdc_screen, width, height);
+        if hbm == 0 {
+            DeleteDC(hdc_mem);
+            ReleaseDC(0, hdc_screen);
+            return Err("CreateCompatibleBitmap failed".to_string());
+        }
         let old = SelectObject(hdc_mem, hbm);
 
         // PW_RENDERFULLCONTENT = 2 captures DirectComposition/Edge hardware-accelerated frames even when occluded
         const PW_RENDERFULLCONTENT: u32 = 2;
-        let ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT);
-        if ok == 0 {
-            const SRCCOPY: DWORD = 0x00CC0020;
-            BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, rect.left, rect.top, SRCCOPY);
+        const SRCCOPY_CAPTUREBLT: DWORD = 0x00CC0020 | 0x40000000;
+        let pw_ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT);
+        if pw_ok == 0 {
+            BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, rect.left, rect.top, SRCCOPY_CAPTUREBLT);
         }
+
+        // Deselect bitmap from memory DC before GetDIBits per Win32 GDI contract
+        SelectObject(hdc_mem, old);
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -482,7 +559,7 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
         };
 
         let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
-        let lines = GetDIBits(
+        let mut lines = GetDIBits(
             hdc_mem,
             hbm,
             0,
@@ -492,7 +569,22 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
             0,
         );
 
-        SelectObject(hdc_mem, old);
+        // If PrintWindow returned a completely black frame, retry via BitBlt(SRCCOPY|CAPTUREBLT)
+        if lines > 0 && pw_ok != 0 && is_all_black_bgra(&buf) {
+            let old2 = SelectObject(hdc_mem, hbm);
+            BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, rect.left, rect.top, SRCCOPY_CAPTUREBLT);
+            SelectObject(hdc_mem, old2);
+            lines = GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                height as u32,
+                buf.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                0,
+            );
+        }
+
         DeleteObject(hbm);
         DeleteDC(hdc_mem);
         ReleaseDC(0, hdc_screen);
@@ -529,9 +621,26 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
             (buf, src_w, src_h)
         };
 
-        let png = encode_bgra_to_png(&final_buf, out_w, out_h);
+        let png = encode_bgra_to_png(&final_buf, out_w, out_h)?;
         Ok((png, out_w, out_h))
     }
+}
+
+fn is_all_black_bgra(buf: &[u8]) -> bool {
+    let pixels = buf.len() / 4;
+    if pixels == 0 {
+        return true;
+    }
+    let step = (pixels / 32).max(1);
+    let mut i = 0usize;
+    while i < pixels {
+        let off = i * 4;
+        if buf[off] != 0 || buf[off + 1] != 0 || buf[off + 2] != 0 {
+            return false;
+        }
+        i += step;
+    }
+    true
 }
 
 // =========================================================================
@@ -621,7 +730,7 @@ pub struct UiaSnapshot {
 pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<UiaSnapshot, String> {
     unsafe {
         // COINIT_MULTITHREADED = 0x0
-        let _ = CoInitializeEx(null_mut(), 0);
+        let _co_guard = CoInitGuard::init_mta();
         let mut uia_ptr: *mut c_void = null_mut();
         let hr = CoCreateInstance(
             &CLSID_CUIAUTOMATION,
@@ -631,7 +740,6 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             &mut uia_ptr,
         );
         if hr < 0 || uia_ptr.is_null() {
-            CoUninitialize();
             return Err(format!("CoCreateInstance(IUIAutomation) failed: 0x{:08X}", hr as u32));
         }
         let uia = uia_ptr as *mut ComObj;
@@ -643,7 +751,6 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
         let hr_root = elem_from_hwnd(uia, hwnd, &mut root_elem);
         if hr_root < 0 || root_elem.is_null() {
             com_release(uia);
-            CoUninitialize();
             return Err(format!("ElementFromHandle failed: 0x{:08X}", hr_root as u32));
         }
 
@@ -655,7 +762,6 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
         if hr_w < 0 || walker.is_null() {
             com_release(root_elem);
             com_release(uia);
-            CoUninitialize();
             return Err(format!("get_ControlViewWalker failed: 0x{:08X}", hr_w as u32));
         }
 
@@ -688,7 +794,7 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             // IUIAutomationElement vtable indices (Windows SDK UIAutomationClient.h):
             // 21: get_CurrentControlType(*mut i32)
             // 23: get_CurrentName(*mut BSTR)
-            // 32: get_CurrentIsEnabled(*mut BOOL)
+            // 28: get_CurrentIsEnabled(*mut BOOL)
             // 43: get_CurrentBoundingRectangle(*mut RECT)
             let get_ct: extern "system" fn(*mut ComObj, *mut i32) -> HRESULT =
                 std::mem::transmute(*(*elem).vtable.add(21));
@@ -775,7 +881,6 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
         }
         com_release(walker);
         com_release(uia);
-        CoUninitialize();
 
         let mut lines: Vec<String> = Vec::with_capacity(doc_lines.len().min(220) + 25);
         if !doc_lines.is_empty() {
@@ -820,6 +925,7 @@ const MOUSEEVENTF_RIGHTUP: DWORD = 0x0010;
 const MOUSEEVENTF_WHEEL: DWORD = 0x0800;
 const MOUSEEVENTF_VIRTUALDESK: DWORD = 0x4000;
 const MOUSEEVENTF_ABSOLUTE: DWORD = 0x8000;
+const KEYEVENTF_EXTENDEDKEY: DWORD = 0x0001;
 const KEYEVENTF_KEYUP: DWORD = 0x0002;
 const KEYEVENTF_UNICODE: DWORD = 0x0004;
 
@@ -851,7 +957,7 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
     LAST_UIA_CLICK.store(packed, std::sync::atomic::Ordering::Relaxed);
 
     unsafe {
-        let _ = CoInitializeEx(null_mut(), 0);
+        let _co_guard = CoInitGuard::init_mta();
         let mut uia_ptr: *mut c_void = null_mut();
         let hr = CoCreateInstance(
             &CLSID_CUIAUTOMATION,
@@ -861,7 +967,6 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
             &mut uia_ptr,
         );
         if hr < 0 || uia_ptr.is_null() {
-            CoUninitialize();
             return Err("CoCreateInstance failed".to_string());
         }
         let uia = uia_ptr as *mut ComObj;
@@ -873,14 +978,12 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
         let mut root_elem: *mut ComObj = null_mut();
         if elem_from_hwnd(uia, hwnd, &mut root_elem) < 0 || root_elem.is_null() {
             com_release(uia);
-            CoUninitialize();
             return Err("ElementFromHandle failed".to_string());
         }
         let mut walker: *mut ComObj = null_mut();
         if get_walker(uia, &mut walker) < 0 || walker.is_null() {
             com_release(root_elem);
             com_release(uia);
-            CoUninitialize();
             return Err("get_ControlViewWalker failed".to_string());
         }
         let get_first_child: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
@@ -1023,7 +1126,6 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
 
         com_release(walker);
         com_release(uia);
-        CoUninitialize();
         if succeeded {
             Ok(())
         } else {
@@ -1037,7 +1139,7 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
 /// Works even when Windows SendInput is blocked (e.g. locked desktop / LogonUI).
 pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
     unsafe {
-        let _ = CoInitializeEx(null_mut(), 0);
+        let _co_guard = CoInitGuard::init_mta();
         let mut uia_ptr: *mut c_void = null_mut();
         let hr = CoCreateInstance(
             &CLSID_CUIAUTOMATION,
@@ -1047,7 +1149,6 @@ pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
             &mut uia_ptr,
         );
         if hr < 0 || uia_ptr.is_null() {
-            CoUninitialize();
             return Err("CoCreateInstance failed".to_string());
         }
         let uia = uia_ptr as *mut ComObj;
@@ -1061,7 +1162,6 @@ pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
         let hr_el = elem_from_pt(uia, POINT { x: px, y: py }, &mut cur_elem);
         if hr_el < 0 || cur_elem.is_null() {
             com_release(uia);
-            CoUninitialize();
             return Err("ElementFromPoint returned null".to_string());
         }
 
@@ -1114,7 +1214,6 @@ pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
             com_release(walker);
         }
         com_release(uia);
-        CoUninitialize();
         if succeeded {
             Ok(())
         } else {
@@ -1126,7 +1225,7 @@ pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
 /// Sets text on the currently focused UIA element via ValuePattern::SetValue (works even while locked).
 pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
     unsafe {
-        let _ = CoInitializeEx(null_mut(), 0);
+        let _co_guard = CoInitGuard::init_mta();
         let mut uia_ptr: *mut c_void = null_mut();
         let hr = CoCreateInstance(
             &CLSID_CUIAUTOMATION,
@@ -1136,7 +1235,6 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
             &mut uia_ptr,
         );
         if hr < 0 || uia_ptr.is_null() {
-            CoUninitialize();
             return Err("CoCreateInstance failed".to_string());
         }
         let uia = uia_ptr as *mut ComObj;
@@ -1158,11 +1256,13 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
                     std::mem::transmute(*(*uia).vtable.add(14));
                 let mut root_elem: *mut ComObj = null_mut();
                 let mut walker: *mut ComObj = null_mut();
-                if elem_from_hwnd(uia, last_hwnd, &mut root_elem) >= 0
-                    && !root_elem.is_null()
-                    && get_walker(uia, &mut walker) >= 0
-                    && !walker.is_null()
-                {
+                let got_root = elem_from_hwnd(uia, last_hwnd, &mut root_elem) >= 0 && !root_elem.is_null();
+                let got_walker = got_root && get_walker(uia, &mut walker) >= 0 && !walker.is_null();
+                if got_root && !got_walker {
+                    com_release(root_elem);
+                    root_elem = null_mut();
+                }
+                if got_walker {
                     let get_first_child: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
                         std::mem::transmute(*(*walker).vtable.add(4));
                     let get_next_sibling: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
@@ -1239,7 +1339,6 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
         }
         if elem.is_null() {
             com_release(uia);
-            CoUninitialize();
             return Err("GetFocusedElement and hwnd fallback returned null".to_string());
         }
         let get_pat: extern "system" fn(*mut ComObj, i32, *mut *mut ComObj) -> HRESULT =
@@ -1265,7 +1364,6 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
         };
         com_release(elem);
         com_release(uia);
-        CoUninitialize();
         res
     }
 }
@@ -1279,8 +1377,8 @@ pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Resul
         // Compute virtual desktop absolute coordinates [0..65535] so Chromium/Edge receives real pointer-move + down + up
         let vx = GetSystemMetrics(76); // SM_XVIRTUALSCREEN
         let vy = GetSystemMetrics(77); // SM_YVIRTUALSCREEN
-        let vw = GetSystemMetrics(78).max(1); // SM_CXVIRTUALSCREEN
-        let vh = GetSystemMetrics(79).max(1); // SM_CYVIRTUALSCREEN
+        let vw = (GetSystemMetrics(78) - 1).max(1); // SM_CXVIRTUALSCREEN - 1
+        let vh = (GetSystemMetrics(79) - 1).max(1); // SM_CYVIRTUALSCREEN - 1
         let abs_x = (((px - vx) as i64 * 65535) / vw as i64).clamp(0, 65535) as i32;
         let abs_y = (((py - vy) as i64 * 65535) / vh as i64).clamp(0, 65535) as i32;
 
@@ -1313,7 +1411,7 @@ pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Resul
                     dx: abs_x,
                     dy: abs_y,
                     mouseData: 0,
-                    dwFlags: down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwFlags: MOUSEEVENTF_MOVE | down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -1326,7 +1424,7 @@ pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Resul
                     dx: abs_x,
                     dy: abs_y,
                     mouseData: 0,
-                    dwFlags: up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwFlags: MOUSEEVENTF_MOVE | up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -1334,7 +1432,10 @@ pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Resul
         };
         let s1 = SendInput(1, &down_inp, size_of::<INPUT>() as i32);
         thread::sleep(Duration::from_millis(35));
-        let s2 = SendInput(1, &up_inp, size_of::<INPUT>() as i32);
+        let mut s2 = SendInput(1, &up_inp, size_of::<INPUT>() as i32);
+        if s1 > 0 && s2 == 0 {
+            s2 = SendInput(1, &up_inp, size_of::<INPUT>() as i32);
+        }
         if s0 == 0 || s1 == 0 || s2 == 0 {
             return Err(format!("SendInput blocked (sent={s0},{s1},{s2}; possible UIPI or locked desktop)"));
         }
@@ -1354,7 +1455,7 @@ pub fn click_normalized(hwnd: HWND, x_norm: f64, y_norm: f64, right_click: bool)
     click_screen_pt(hwnd, px, py, right_click)
 }
 
-pub fn scroll_wheel(hwnd: HWND, clicks: i32, x_norm: Option<f64>, y_norm: Option<f64>) {
+pub fn scroll_wheel(hwnd: HWND, clicks: i32, x_norm: Option<f64>, y_norm: Option<f64>) -> Result<(), String> {
     restore_and_focus(hwnd);
     unsafe {
         let mut rect = RECT::default();
@@ -1371,16 +1472,20 @@ pub fn scroll_wheel(hwnd: HWND, clicks: i32, x_norm: Option<f64>, y_norm: Option
         inp.u.mi = MOUSEINPUT {
             dx: 0,
             dy: 0,
-            mouseData: (clicks * 120) as DWORD,
+            mouseData: clicks.saturating_mul(120) as DWORD,
             dwFlags: MOUSEEVENTF_WHEEL,
             time: 0,
             dwExtraInfo: 0,
         };
-        SendInput(1, &inp, size_of::<INPUT>() as i32);
+        let sent = SendInput(1, &inp, size_of::<INPUT>() as i32);
+        if sent == 0 {
+            return Err("SendInput blocked during scroll (possible UIPI or locked desktop)".to_string());
+        }
     }
+    Ok(())
 }
 
-pub fn type_unicode_text(hwnd: HWND, text: &str) {
+pub fn type_unicode_text(hwnd: HWND, text: &str) -> Result<(), String> {
     restore_and_focus(hwnd);
     let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
     for code_unit in text.encode_utf16() {
@@ -1410,10 +1515,19 @@ pub fn type_unicode_text(hwnd: HWND, text: &str) {
         });
     }
     if !inputs.is_empty() {
-        unsafe {
-            SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+        if sent < inputs.len() as u32 {
+            return Err(format!(
+                "SendInput blocked during type_text (sent {sent}/{}; possible UIPI or locked desktop)",
+                inputs.len()
+            ));
         }
     }
+    Ok(())
+}
+
+fn is_extended_vk(vk: WORD) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C)
 }
 
 fn vk_from_name(name: &str) -> Option<WORD> {
@@ -1428,15 +1542,16 @@ fn vk_from_name(name: &str) -> Option<WORD> {
         }
     }
     match n.as_str() {
-        "ctrl" | "control" => Some(0x11),
-        "alt" => Some(0x12),
-        "shift" => Some(0x10),
-        "win" | "windows" | "meta" => Some(0x5B),
+        "ctrl" | "control" | "lctrl" | "rctrl" => Some(0x11),
+        "alt" | "lalt" | "ralt" => Some(0x12),
+        "shift" | "lshift" | "rshift" => Some(0x10),
+        "win" | "windows" | "meta" | "super" | "lwin" | "rwin" => Some(0x5B),
         "enter" | "return" => Some(0x0D),
         "tab" => Some(0x09),
         "esc" | "escape" => Some(0x1B),
         "space" => Some(0x20),
         "backspace" | "back" => Some(0x08),
+        "ins" | "insert" => Some(0x2D),
         "del" | "delete" => Some(0x2E),
         "up" | "arrowup" => Some(0x26),
         "down" | "arrowdown" => Some(0x28),
@@ -1452,61 +1567,96 @@ fn vk_from_name(name: &str) -> Option<WORD> {
         "f4" => Some(0x73),
         "f5" => Some(0x74),
         "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
         "f11" => Some(0x7A),
         "f12" => Some(0x7B),
+        "-" | "minus" => Some(0xBD),
+        "=" | "equal" | "plus" => Some(0xBB),
+        "[" | "lbracket" => Some(0xDB),
+        "]" | "rbracket" => Some(0xDD),
+        ";" | "semicolon" => Some(0xBA),
+        "'" | "quote" => Some(0xDE),
+        "," | "comma" => Some(0xBC),
+        "." | "period" => Some(0xBE),
+        "/" | "slash" => Some(0xBF),
+        "\\" | "backslash" => Some(0xDC),
+        "`" | "backtick" | "grave" => Some(0xC0),
         _ => None,
     }
 }
 
 pub fn press_key_combo(hwnd: HWND, modifiers: &[String], key: &str) -> Result<(), String> {
-    restore_and_focus(hwnd);
     let mut vks: Vec<WORD> = Vec::new();
     for m in modifiers {
-        if let Some(vk) = vk_from_name(m) {
+        for tok in m.split(|c: char| c == '+' || c == ',' || c.is_whitespace()) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let vk = vk_from_name(t).ok_or_else(|| format!("Unknown modifier key '{t}'"))?;
             vks.push(vk);
         }
     }
     for part in key.split('+') {
-        if let Some(vk) = vk_from_name(part) {
-            vks.push(vk);
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
         }
+        let vk = vk_from_name(t).ok_or_else(|| format!("Unknown key '{t}'"))?;
+        vks.push(vk);
     }
     if vks.is_empty() {
         return Err(format!("Unknown key '{key}'"));
     }
 
+    restore_and_focus(hwnd);
+
     let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
     for &vk in &vks {
+        let ext = if is_extended_vk(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 };
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
             u: INPUT_UNION {
                 ki: KEYBDINPUT {
                     wVk: vk,
                     wScan: 0,
-                    dwFlags: 0,
+                    dwFlags: ext,
                     time: 0,
                     dwExtraInfo: 0,
                 },
             },
         });
     }
+    let mut keyups: Vec<INPUT> = Vec::with_capacity(vks.len());
     for &vk in vks.iter().rev() {
-        inputs.push(INPUT {
+        let ext = if is_extended_vk(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        let up = INPUT {
             r#type: INPUT_KEYBOARD,
             u: INPUT_UNION {
                 ki: KEYBDINPUT {
                     wVk: vk,
                     wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
+                    dwFlags: ext | KEYEVENTF_KEYUP,
                     time: 0,
                     dwExtraInfo: 0,
                 },
             },
-        });
+        };
+        inputs.push(up);
+        keyups.push(up);
     }
-    unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
-        let _ = GetSystemMetrics(0);
+    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent < inputs.len() as u32 {
+        unsafe {
+            let _ = SendInput(keyups.len() as u32, keyups.as_ptr(), size_of::<INPUT>() as i32);
+        }
+        return Err(format!(
+            "SendInput blocked during press_key (sent {sent}/{}; possible UIPI or locked desktop)",
+            inputs.len()
+        ));
     }
     Ok(())
 }

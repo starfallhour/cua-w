@@ -2,7 +2,7 @@
 
 A tiny, native Rust Windows Computer-Use Agent (CUA) engine and stdio MCP server.
 
-`cua-w` talks directly to raw Win32 FFI (`EnumWindows`, `PrintWindow`, `SendInput`) and COM `IUIAutomation` with only **3 crates** (`serde`, `serde_json`, `miniz_oxide`). No `windows-rs`, no `tokio`, no `reqwest`, no Python or Node runtime. It compiles down to a single **~650 KB** release binary with sub-second full window observation.
+`cua-w` talks directly to raw Win32 FFI (`EnumWindows`, `PrintWindow`, `SendInput`) and COM `IUIAutomation` with only **3 direct crates** (`serde`, `serde_json`, `miniz_oxide` — 13 total transitive crates, 8 linked into the release binary). No `windows-rs`, no `tokio`, no `reqwest`, no Python or Node runtime. It compiles down to a single **~700 KB** release binary with sub-second full window observation.
 
 ## Measured Performance
 

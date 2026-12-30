@@ -2,3 +2,4 @@
 config.json
 *.log
 *.png
+trace.jsonl

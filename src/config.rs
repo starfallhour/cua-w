@@ -65,10 +65,62 @@ fn default_shots_dir() -> String {
 }
 fn default_prompt_file() -> String { "prompts/system_prompt.md".to_string() }
 
+fn default_safety_stop_keywords() -> Vec<String> {
+    [
+        "captcha",
+        "two-factor",
+        "2fa",
+        "verification code",
+        "one-time password",
+        "payment confirmation",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_blocked_hotkeys() -> Vec<String> {
+    [
+        "win+r",
+        "alt+f4",
+        "ctrl+alt+del",
+        "shift+del",
+        "ctrl+esc",
+        "win+s",
+        "win+q",
+        "win+e",
+        "win+i",
+        "alt+space",
+        "win",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_blocked_apps() -> Vec<String> {
+    [
+        "1password",
+        "bitwarden",
+        "keepass",
+        "regedit",
+        "taskmgr",
+        "powershell",
+        "cmd.exe",
+        "wt.exe",
+        "wsl",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CuaConfig {
     #[serde(default = "default_api_url")]
     pub api_base_url: String,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     #[serde(default = "default_caller_keys")]
     pub caller_keys_path: String,
     #[serde(default = "default_caller_name")]
@@ -99,12 +151,23 @@ pub struct CuaConfig {
     pub system_prompt_file: String,
     #[serde(default)]
     pub efficiency: EfficiencyConfig,
-    #[serde(default)]
+    #[serde(default = "default_safety_stop_keywords")]
     pub safety_stop_keywords: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_blocked_hotkeys")]
     pub blocked_hotkeys: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_blocked_apps")]
     pub blocked_apps: Vec<String>,
+}
+
+impl CuaConfig {
+    pub fn effective_shots_dir(&self) -> PathBuf {
+        let trimmed = self.shots_dir.trim();
+        if trimmed.is_empty() {
+            PathBuf::from(default_shots_dir())
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
 }
 
 pub fn project_root() -> PathBuf {
@@ -170,10 +233,25 @@ pub fn resolve_api_key(cfg: &CuaConfig) -> String {
 }
 
 pub fn redact_text(input: &str) -> String {
+    const SENSITIVE_MARKERS: &[&str] = &[
+        "bearer ",
+        "authorization:",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "cookie:",
+        "password=",
+        "sk-",
+        "ghp_",
+        "github_pat_",
+    ];
     let mut out = String::with_capacity(input.len());
     for line in input.lines() {
         let low = line.to_lowercase();
-        if low.contains("bearer ") || low.contains("api_key=") || low.contains("cookie:") || low.contains("password=") {
+        if SENSITIVE_MARKERS.iter().any(|m| low.contains(m)) {
             out.push_str("<REDACTED_LINE>");
         } else {
             out.push_str(line);
@@ -186,38 +264,69 @@ pub fn redact_text(input: &str) -> String {
     out
 }
 
-pub fn normalize_hotkey(modifiers: &[String], key: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for m in modifiers {
-        for tok in m.split(|c: char| c == '+' || c == ',' || c.is_whitespace()) {
-            let t = tok.trim().to_lowercase();
-            if !t.is_empty() {
-                parts.push(alias_key(&t));
-            }
-        }
-    }
-    for tok in key.split('+') {
-        let t = tok.trim().to_lowercase();
-        if !t.is_empty() {
-            parts.push(alias_key(&t));
-        }
-    }
-    if parts.len() > 1 {
-        let last = parts.pop().unwrap();
-        parts.sort();
-        parts.push(last);
-    }
-    parts.join("+")
-}
-
 fn alias_key(k: &str) -> String {
     match k {
-        "control" => "ctrl".into(),
-        "windows" | "meta" | "super" => "win".into(),
+        "control" | "lctrl" | "rctrl" => "ctrl".into(),
+        "lalt" | "ralt" => "alt".into(),
+        "lshift" | "rshift" => "shift".into(),
+        "windows" | "meta" | "super" | "lwin" | "rwin" => "win".into(),
         "escape" => "esc".into(),
         "delete" => "del".into(),
+        "return" => "enter".into(),
         other => other.into(),
     }
+}
+
+fn is_modifier(k: &str) -> bool {
+    matches!(k, "alt" | "ctrl" | "shift" | "win")
+}
+
+pub fn normalize_hotkey(modifiers: &[String], key: &str) -> String {
+    let mut mods: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+
+    let mut push_tok = |raw: &str| {
+        let t = raw.trim().to_lowercase();
+        if t.is_empty() {
+            return;
+        }
+        let canon = alias_key(&t);
+        if is_modifier(&canon) {
+            mods.push(canon);
+        } else {
+            keys.push(canon);
+        }
+    };
+
+    for m in modifiers {
+        for tok in m.split(|c: char| c == '+' || c == ',' || c.is_whitespace()) {
+            push_tok(tok);
+        }
+    }
+    for tok in key.split(|c: char| c == '+' || c == ',' || c.is_whitespace()) {
+        push_tok(tok);
+    }
+
+    mods.sort();
+    mods.dedup();
+    keys.sort();
+    keys.dedup();
+    mods.extend(keys);
+    mods.join("+")
+}
+
+pub fn check_app_safety(target: &str, cfg: &CuaConfig) -> Option<String> {
+    let low = target.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    for ba in &cfg.blocked_apps {
+        let b = ba.trim().to_lowercase();
+        if !b.is_empty() && low.contains(&b) {
+            return Some(format!("Blocked sensitive app target '{target}'"));
+        }
+    }
+    None
 }
 
 pub fn check_step_safety(tool: &str, args: &Value, cfg: &CuaConfig) -> Option<String> {
@@ -227,6 +336,7 @@ pub fn check_step_safety(tool: &str, args: &Value, cfg: &CuaConfig) -> Option<St
             .blocked_hotkeys
             .iter()
             .map(|hk| normalize_hotkey(&[], hk))
+            .filter(|hk| !hk.is_empty())
             .collect();
         let mut mods = Vec::new();
         if let Some(arr) = args.get("modifiers").and_then(|v| v.as_array()) {
@@ -253,13 +363,9 @@ pub fn check_step_safety(tool: &str, args: &Value, cfg: &CuaConfig) -> Option<St
             .get("app")
             .or_else(|| args.get("name"))
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
-        for ba in &cfg.blocked_apps {
-            let b = ba.to_lowercase();
-            if !b.is_empty() && target.contains(&b) {
-                return Some(format!("Blocked sensitive app target '{target}'"));
-            }
+            .unwrap_or("");
+        if let Some(reason) = check_app_safety(target, cfg) {
+            return Some(reason);
         }
     }
     None

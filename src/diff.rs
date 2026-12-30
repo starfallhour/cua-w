@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PruneStats {
@@ -14,6 +14,11 @@ const KEEP_ROLES: &[&str] = &[
     "window", "dialog", "toolbar", "menubar", "slider", "spinner", "heading",
     "text", "static", "image", "table", "cell", "row",
 ];
+
+fn contains_keep_role(low: &str) -> bool {
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| !tok.is_empty() && KEEP_ROLES.contains(&tok))
+}
 
 pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
     let raw_chars = raw.len();
@@ -48,7 +53,7 @@ pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
             || trimmed.contains('"')
             || trimmed.contains('\'')
             || low.contains("http")
-            || KEEP_ROLES.iter().any(|r| low.contains(r));
+            || contains_keep_role(&low);
         if !has_signal && trimmed.len() < 12 {
             continue;
         }
@@ -86,7 +91,7 @@ pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
     (out, stats)
 }
 
-/// Fast line-set incremental UIA diff: returns (payload, changed_ratio, used_diff).
+/// Fast line-multiset incremental UIA diff: returns (payload, changed_ratio, used_diff).
 pub fn compute_uia_diff(prev: &str, curr: &str, unchanged_threshold: f64) -> (String, f64, bool) {
     if prev.is_empty() {
         return (curr.to_string(), 1.0, false);
@@ -97,11 +102,22 @@ pub fn compute_uia_diff(prev: &str, curr: &str, unchanged_threshold: f64) -> (St
         return (String::new(), 1.0, false);
     }
 
-    let prev_set: HashSet<&str> = prev_lines.iter().copied().collect();
-    let curr_set: HashSet<&str> = curr_lines.iter().copied().collect();
+    let mut prev_freq: HashMap<&str, usize> = HashMap::with_capacity(prev_lines.len());
+    for &l in &prev_lines {
+        *prev_freq.entry(l).or_insert(0) += 1;
+    }
+    let mut curr_freq: HashMap<&str, usize> = HashMap::with_capacity(curr_lines.len());
+    for &l in &curr_lines {
+        *curr_freq.entry(l).or_insert(0) += 1;
+    }
 
-    let common = curr_set.intersection(&prev_set).count();
-    let denom = prev_set.len().max(curr_set.len()).max(1);
+    let mut common = 0usize;
+    for (&l, &cnt) in &curr_freq {
+        if let Some(&pcnt) = prev_freq.get(l) {
+            common += cnt.min(pcnt);
+        }
+    }
+    let denom = prev_lines.len().max(curr_lines.len()).max(1);
     let similarity = common as f64 / denom as f64;
     let changed_ratio = ((1.0 - similarity) * 1000.0).round() / 1000.0;
 
@@ -110,20 +126,49 @@ pub fn compute_uia_diff(prev: &str, curr: &str, unchanged_threshold: f64) -> (St
     }
 
     let mut diff_lines = vec![format!("[UIA DIFF vs prev turn | similarity={similarity:.2}]")];
-    let mut rem_count = 0usize;
-    for l in &prev_lines {
-        if !curr_set.contains(l) && rem_count < 40 {
+
+    let mut curr_rem = curr_freq.clone();
+    let mut rem_shown = 0usize;
+    let mut rem_omitted = 0usize;
+    for &l in &prev_lines {
+        if let Some(c) = curr_rem.get_mut(l) {
+            if *c > 0 {
+                *c -= 1;
+                continue;
+            }
+        }
+        if rem_shown < 40 {
             diff_lines.push(format!("- {l}"));
-            rem_count += 1;
+            rem_shown += 1;
+        } else {
+            rem_omitted += 1;
         }
     }
-    let mut add_count = 0usize;
-    for l in &curr_lines {
-        if !prev_set.contains(l) && add_count < 80 {
+    if rem_omitted > 0 {
+        diff_lines.push(format!("... (-{rem_omitted} removed lines omitted)"));
+    }
+
+    let mut prev_rem = prev_freq;
+    let mut add_shown = 0usize;
+    let mut add_omitted = 0usize;
+    for &l in &curr_lines {
+        if let Some(c) = prev_rem.get_mut(l) {
+            if *c > 0 {
+                *c -= 1;
+                continue;
+            }
+        }
+        if add_shown < 80 {
             diff_lines.push(format!("+ {l}"));
-            add_count += 1;
+            add_shown += 1;
+        } else {
+            add_omitted += 1;
         }
     }
+    if add_omitted > 0 {
+        diff_lines.push(format!("... (+{add_omitted} added lines omitted)"));
+    }
+
     if diff_lines.len() == 1 {
         diff_lines.push("(no UI tree changes)".to_string());
     }

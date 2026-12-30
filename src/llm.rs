@@ -1,27 +1,82 @@
-use crate::config::{resolve_api_key, CuaConfig};
+use crate::config::{redact_text, resolve_api_key, CuaConfig};
 use crate::png_enc::base64_encode;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-fn parse_host_port_prefix(base_url: &str) -> Result<(String, u16, String), String> {
+fn has_crlf(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n')
+}
+
+pub fn is_localhost_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_lowercase();
+    if bare == "localhost" || bare == "::1" {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+pub fn parse_host_port_prefix(
+    base_url: &str,
+    allow_insecure_http: bool,
+) -> Result<(String, u16, String), String> {
     let s = base_url.trim().trim_end_matches('/');
-    let rest = s
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("Only http:// OpenAI-compatible endpoints are supported natively (use a local proxy for HTTPS): {base_url}"))?;
+    if has_crlf(s) {
+        return Err("Invalid control characters in api_base_url".to_string());
+    }
+    let rest = s.strip_prefix("http://").ok_or_else(|| {
+        format!(
+            "Only http:// OpenAI-compatible endpoints are supported natively (use a local proxy for HTTPS): {base_url}"
+        )
+    })?;
     let (host_port, prefix) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (
-            h.to_string(),
-            p.parse::<u16>()
-                .map_err(|e| format!("Invalid port in {base_url}: {e}"))?,
-        ),
-        None => (host_port.to_string(), 80),
+    if host_port.is_empty() {
+        return Err(format!("Missing host in {base_url}"));
+    }
+
+    let (host, port) = if host_port.starts_with('[') {
+        let close = host_port
+            .find(']')
+            .ok_or_else(|| format!("Invalid IPv6 host in {base_url}"))?;
+        let h = &host_port[..=close];
+        let after = &host_port[close + 1..];
+        let p = if let Some(ps) = after.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|e| format!("Invalid port in {base_url}: {e}"))?
+        } else if after.is_empty() {
+            80
+        } else {
+            return Err(format!("Invalid IPv6 host/port in {base_url}"));
+        };
+        (h.to_string(), p)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>()
+                    .map_err(|e| format!("Invalid port in {base_url}: {e}"))?,
+            ),
+            None => (host_port.to_string(), 80),
+        }
     };
+
+    if !allow_insecure_http && !is_localhost_host(&host) {
+        return Err(format!(
+            "Refusing plaintext http:// to non-localhost host '{host}'. Use a local HTTPS proxy on 127.0.0.1 or explicitly set \"allow_insecure_http\": true in config.json."
+        ));
+    }
+
     Ok((host, port, prefix.to_string()))
 }
 
@@ -34,8 +89,20 @@ fn http_request(
     body: Option<&[u8]>,
     timeout_s: u64,
 ) -> Result<(u16, String), String> {
+    if has_crlf(host) || has_crlf(path) || api_key.is_some_and(has_crlf) {
+        return Err("Refusing HTTP header containing CR/LF".to_string());
+    }
+
     let addr = format!("{host}:{port}");
-    let mut stream = TcpStream::connect(&addr)
+    let connect_dur = Duration::from_secs(timeout_s.clamp(3, 15));
+    let mut addrs = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS/address resolve for {addr} failed: {e}"))?;
+    let sock_addr = addrs
+        .next()
+        .ok_or_else(|| format!("No socket address resolved for {addr}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&sock_addr, connect_dur)
         .map_err(|e| format!("TCP connect to {addr} failed: {e}"))?;
     let dur = Duration::from_secs(timeout_s.max(3));
     let _ = stream.set_read_timeout(Some(dur));
@@ -71,12 +138,27 @@ fn http_request(
         .read_to_end(&mut raw)
         .map_err(|e| format!("HTTP read failed: {e}"))?;
 
-    let split_pos = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Malformed HTTP response (no header boundary)".to_string())?;
-    let header_str = String::from_utf8_lossy(&raw[..split_pos]).to_string();
-    let body_bytes = &raw[split_pos + 4..];
+    // Skip interim 100 Continue headers if present.
+    let mut slice: &[u8] = &raw;
+    let (header_str, body_bytes) = loop {
+        let split_pos = slice
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "Malformed HTTP response (no header boundary)".to_string())?;
+        let hdr = String::from_utf8_lossy(&slice[..split_pos]).to_string();
+        let rest = &slice[split_pos + 4..];
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if code == 100 {
+            slice = rest;
+            continue;
+        }
+        break (hdr, rest);
+    };
 
     let status = header_str
         .lines()
@@ -86,8 +168,11 @@ fn http_request(
         .unwrap_or(0);
 
     let is_chunked = header_str
-        .to_lowercase()
-        .contains("transfer-encoding: chunked");
+        .lines()
+        .any(|l| {
+            let low = l.to_lowercase();
+            low.starts_with("transfer-encoding:") && low.contains("chunked")
+        });
     let decoded = if is_chunked {
         decode_chunked(body_bytes)?
     } else {
@@ -97,41 +182,49 @@ fn http_request(
     Ok((status, String::from_utf8_lossy(&decoded).to_string()))
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+        let pos = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "Malformed chunked response (missing CRLF)".to_string())?;
         let size_str = std::str::from_utf8(&data[..pos])
-            .unwrap_or("0")
+            .map_err(|_| "Invalid UTF-8 in chunk size".to_string())?
             .split(';')
             .next()
-            .unwrap_or("0")
+            .unwrap_or("")
             .trim();
-        let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| format!("Invalid hex chunk size '{size_str}'"))?;
         data = &data[pos + 2..];
         if size == 0 {
-            break;
+            return Ok(out);
         }
         if data.len() < size {
-            out.extend_from_slice(data);
-            break;
+            return Err(format!(
+                "Truncated chunked response: expected {size} bytes, got {}",
+                data.len()
+            ));
         }
         out.extend_from_slice(&data[..size]);
         data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
+        if !data.starts_with(b"\r\n") {
+            return Err("Malformed chunked response (missing trailing CRLF)".to_string());
         }
+        data = &data[2..];
     }
-    Ok(out)
 }
 
 pub fn check_llm_models(cfg: &CuaConfig, target_model: &str) -> Result<(usize, bool), String> {
-    let (host, port, prefix) = parse_host_port_prefix(&cfg.api_base_url)?;
+    let (host, port, prefix) = parse_host_port_prefix(&cfg.api_base_url, cfg.allow_insecure_http)?;
     let path = format!("{prefix}/models");
     let api_key = resolve_api_key(cfg);
-    let key_opt = if api_key.is_empty() { None } else { Some(api_key.as_str()) };
+    let key_opt = if api_key.is_empty() {
+        None
+    } else {
+        Some(api_key.as_str())
+    };
     let (status, body) = http_request(&host, port, "GET", &path, key_opt, None, 5)?;
     if status != 200 {
         return Err(format!("GET /models returned HTTP {status}"));
@@ -159,9 +252,13 @@ pub fn call_llm_vision(
     user_text: &str,
     png_bytes: Option<&[u8]>,
 ) -> Result<(Value, String, u64), String> {
-    let (host, port, prefix) = parse_host_port_prefix(&cfg.api_base_url)?;
+    let (host, port, prefix) = parse_host_port_prefix(&cfg.api_base_url, cfg.allow_insecure_http)?;
     let api_key = resolve_api_key(cfg);
-    let key_opt = if api_key.is_empty() { None } else { Some(api_key.as_str()) };
+    let key_opt = if api_key.is_empty() {
+        None
+    } else {
+        Some(api_key.as_str())
+    };
 
     let mut user_content = vec![json!({"type": "text", "text": user_text})];
     if let Some(png) = png_bytes {
@@ -198,8 +295,8 @@ pub fn call_llm_vision(
     )?;
     let latency_ms = t0.elapsed().as_millis() as u64;
 
-    if status < 200 || status >= 300 {
-        let snippet: String = body.chars().take(240).collect();
+    if !(200..300).contains(&status) {
+        let snippet: String = redact_text(&body).chars().take(240).collect();
         return Err(format!("LLM endpoint HTTP {status}: {snippet}"));
     }
 
@@ -221,8 +318,74 @@ pub fn call_llm_vision(
     Ok((parsed, raw_text, latency_ms))
 }
 
+fn strip_think_blocks(text: &str) -> String {
+    let mut out = text.to_string();
+    loop {
+        let low = out.to_lowercase();
+        let Some(start) = low.find("<think>") else {
+            break;
+        };
+        if let Some(rel_end) = low[start + 7..].find("</think>") {
+            let end = start + 7 + rel_end + 8;
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
+fn scan_balanced_json_object(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let cand = &s[start..=j];
+                                if let Ok(v) = serde_json::from_str::<Value>(cand) {
+                                    if v.is_object() {
+                                        return Some(cand);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn extract_json_object(text: &str) -> Result<Value, String> {
-    let mut s = text.trim();
+    let cleaned = strip_think_blocks(text);
+    let mut s = cleaned.trim();
     if let Some(rest) = s.strip_prefix("```json") {
         s = rest.trim();
     } else if let Some(rest) = s.strip_prefix("```") {
@@ -236,12 +399,10 @@ pub fn extract_json_object(text: &str) -> Result<Value, String> {
             return Ok(v);
         }
     }
-    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}')) {
-        if end > start {
-            if let Ok(v) = serde_json::from_str::<Value>(&s[start..=end]) {
-                if v.is_object() {
-                    return Ok(v);
-                }
+    if let Some(obj_str) = scan_balanced_json_object(s) {
+        if let Ok(v) = serde_json::from_str::<Value>(obj_str) {
+            if v.is_object() {
+                return Ok(v);
             }
         }
     }

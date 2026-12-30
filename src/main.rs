@@ -5,7 +5,9 @@ mod mcp;
 mod png_enc;
 mod win32;
 
-use crate::config::{check_step_safety, load_config, project_root, redact_text, CuaConfig};
+use crate::config::{
+    check_app_safety, check_step_safety, load_config, project_root, redact_text, CuaConfig,
+};
 use crate::diff::{compute_uia_diff, prune_uia_tree};
 use crate::llm::{call_llm_vision, check_llm_models};
 use serde_json::{json, Value};
@@ -26,11 +28,33 @@ pub struct RunOpts {
     pub ignore_safety_keywords: bool,
 }
 
-fn unix_ts() -> u64 {
+fn unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+fn validate_norm_coords(x: f64, y: f64) -> Result<(f64, f64), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(format!("Invalid non-finite coordinates ({x}, {y})"));
+    }
+    if !(0.0..=100.0).contains(&x) || !(0.0..=100.0).contains(&y) {
+        return Err(format!(
+            "Coordinates ({x}, {y}) out of normalized [0, 100] range"
+        ));
+    }
+    Ok((x, y))
 }
 
 pub fn exec_health_json(cfg: &CuaConfig, model_override: Option<&str>) -> (bool, Value) {
@@ -45,7 +69,7 @@ pub fn exec_health_json(cfg: &CuaConfig, model_override: Option<&str>) -> (bool,
         };
     let val = json!({
         "engine": "rust-native-win32",
-        "version": "0.1.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "win32_ok": true,
         "visible_windows": wins.len(),
         "win32_enum_ms": win32_ms,
@@ -70,31 +94,32 @@ pub fn exec_apps_json() -> Value {
     })
 }
 
-pub fn exec_state_json(
+pub fn exec_state_with_png(
     cfg: &CuaConfig,
     app: &str,
     max_chars_override: Option<usize>,
     raw_tree: bool,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<u8>), String> {
     let t0 = Instant::now();
     let win = win32::resolve_target_window(app, None)?;
     let t_cap = Instant::now();
     let (png, w, h) = win32::capture_window_png(win.hwnd)?;
     let cap_ms = t_cap.elapsed().as_millis() as u64;
 
-    let shots_dir = PathBuf::from(&cfg.shots_dir);
+    let shots_dir = cfg.effective_shots_dir();
     let _ = fs::create_dir_all(&shots_dir);
-    let img_path = shots_dir.join(format!("state_{}.png", unix_ts()));
+    let img_path = shots_dir.join(format!("state_{}_{}.png", unix_ms(), std::process::id()));
     let _ = fs::write(&img_path, &png);
 
     let t_uia = Instant::now();
-    let uia = win32::walk_uia_tree(win.hwnd, win.rect, 1500)
-        .unwrap_or_else(|_| win32::UiaSnapshot {
+    let uia = win32::walk_uia_tree(win.hwnd, win.rect, 1500).unwrap_or_else(|_| {
+        win32::UiaSnapshot {
             tree_text: String::new(),
             element_centers: Default::default(),
             element_screen_pts: Default::default(),
             node_count: 0,
-        });
+        }
+    });
     let uia_ms = t_uia.elapsed().as_millis() as u64;
 
     let max_chars = max_chars_override.unwrap_or(cfg.efficiency.ui_tree_max_chars);
@@ -103,13 +128,7 @@ pub fn exec_state_json(
         prune_uia_tree(&clean_raw, max_chars)
     } else {
         let mut s = clean_raw.clone();
-        if s.len() > max_chars {
-            let mut end = max_chars;
-            while end > 0 && !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            s.truncate(end);
-        }
+        truncate_utf8(&mut s, max_chars);
         let st = diff::PruneStats {
             raw_chars: clean_raw.len(),
             pruned_chars: s.len(),
@@ -118,7 +137,7 @@ pub fn exec_state_json(
         (s, st)
     };
 
-    Ok(json!({
+    let val = json!({
         "ok": true,
         "app": app,
         "window": win,
@@ -133,7 +152,17 @@ pub fn exec_state_json(
             "total": t0.elapsed().as_millis() as u64
         },
         "ui_tree": tree_out
-    }))
+    });
+    Ok((val, png))
+}
+
+pub fn exec_state_json(
+    cfg: &CuaConfig,
+    app: &str,
+    max_chars_override: Option<usize>,
+    raw_tree: bool,
+) -> Result<Value, String> {
+    exec_state_with_png(cfg, app, max_chars_override, raw_tree).map(|(val, _)| val)
 }
 
 fn normalize_steps(decision: &Value, max_batch: usize) -> Vec<(String, Value)> {
@@ -172,12 +201,20 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
         1
     };
 
-    let prompt_path = project_root().join(&cfg.system_prompt_file);
-    let system_prompt = fs::read_to_string(&prompt_path)
-        .unwrap_or_else(|_| "You are a Windows native CUA. Return compact JSON with status, thought, steps.".to_string());
+    let run_id = format!("run_{}_{}", unix_ms(), std::process::id());
+    if let Some(reason) = check_app_safety(&app, cfg) {
+        return (
+            2,
+            json!({"run_id": run_id, "status": "need_human", "app": app, "summary": reason}),
+        );
+    }
 
-    let run_id = format!("run_{}", unix_ts());
-    let run_dir = PathBuf::from(&cfg.shots_dir).join(&run_id);
+    let prompt_path = project_root().join(&cfg.system_prompt_file);
+    let system_prompt = fs::read_to_string(&prompt_path).unwrap_or_else(|_| {
+        "You are a Windows native CUA. Return compact JSON with status, thought, steps.".to_string()
+    });
+
+    let run_dir = cfg.effective_shots_dir().join(&run_id);
     let _ = fs::create_dir_all(&run_dir);
     let trace_path = run_dir.join("trace.jsonl");
 
@@ -210,6 +247,15 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
 
     for turn in 1..=max_steps {
         let active_win = win32::resolve_active_target(&win);
+        if let Some(reason) = check_app_safety(&active_win.title, cfg)
+            .or_else(|| check_app_safety(&active_win.process, cfg))
+        {
+            final_status = "need_human".to_string();
+            final_summary = format!("Safety gate at turn {turn}: {reason}");
+            append_trace(&trace_path, &json!({"turn": turn, "blocked": reason}));
+            break;
+        }
+
         let uia = win32::walk_uia_tree(active_win.hwnd, active_win.rect, 1500).unwrap_or_else(|_| {
             win32::UiaSnapshot {
                 tree_text: String::new(),
@@ -228,7 +274,9 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
                 .find(|k| !k.is_empty() && low_ui.contains(&k.to_lowercase()))
             {
                 final_status = "need_human".to_string();
-                final_summary = format!("Safety stop triggered at turn {turn}: detected '{kw}' in UI tree.");
+                final_summary =
+                    format!("Safety stop triggered at turn {turn}: detected '{kw}' in UI tree.");
+                append_trace(&trace_path, &json!({"turn": turn, "safety_stop": kw}));
                 break;
             }
         }
@@ -237,14 +285,13 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
             prune_uia_tree(&raw_ui, cfg.efficiency.ui_tree_max_chars)
         } else {
             let mut s = raw_ui.clone();
-            if s.len() > cfg.efficiency.ui_tree_max_chars {
-                s.truncate(cfg.efficiency.ui_tree_max_chars);
-            }
+            truncate_utf8(&mut s, cfg.efficiency.ui_tree_max_chars);
+            let pruned_len = s.len();
             (
                 s,
                 diff::PruneStats {
                     raw_chars: raw_ui.len(),
-                    pruned_chars: raw_ui.len(),
+                    pruned_chars: pruned_len,
                     saved_pct: 0,
                 },
             )
@@ -252,17 +299,25 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
 
         let (ui_payload, changed_ratio, used_diff) =
             if cfg.efficiency.diff_mode && !prev_pruned_ui.is_empty() {
-                compute_uia_diff(&prev_pruned_ui, &pruned_ui, cfg.efficiency.diff_unchanged_threshold)
+                compute_uia_diff(
+                    &prev_pruned_ui,
+                    &pruned_ui,
+                    cfg.efficiency.diff_unchanged_threshold,
+                )
             } else {
                 (pruned_ui.clone(), 1.0, false)
             };
         prev_pruned_ui = pruned_ui.clone();
 
-        let send_img = match vision_mode.as_str() {
-            "always" => true,
-            "never" => false,
-            _ => force_vision_next || pruned_ui.len() < cfg.efficiency.min_uia_chars_for_text_only,
-        };
+        let send_img = cfg.include_screenshot
+            && match vision_mode.as_str() {
+                "always" => true,
+                "never" => false,
+                _ => {
+                    force_vision_next
+                        || pruned_ui.len() < cfg.efficiency.min_uia_chars_for_text_only
+                }
+            };
         force_vision_next = false;
 
         let png_opt = if send_img {
@@ -326,7 +381,12 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("error")
             .to_lowercase();
-        let thought = redact_text(decision.get("thought").and_then(|v| v.as_str()).unwrap_or(""));
+        let thought = redact_text(
+            decision
+                .get("thought")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
         let need_vision = decision
             .get("need_vision")
             .and_then(|v| v.as_bool())
@@ -361,6 +421,11 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
 
         if need_vision && steps.is_empty() {
             force_vision_next = true;
+            append_trace(
+                &trace_path,
+                &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "need_vision_retry": true}),
+            );
+            thread::sleep(Duration::from_millis(100));
             continue;
         }
 
@@ -459,23 +524,27 @@ fn execute_native_step(
                     }
                     return Ok(());
                 }
-                // Fallback if model put "x,y" inside element_id
                 let parts: Vec<&str> = eid.split(',').collect();
                 if parts.len() == 2 {
-                    if let (Ok(x), Ok(y)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
-                        win32::click_normalized(hwnd, x, y, right)?;
+                    if let (Ok(x), Ok(y)) = (
+                        parts[0].trim().parse::<f64>(),
+                        parts[1].trim().parse::<f64>(),
+                    ) {
+                        let (vx, vy) = validate_norm_coords(x, y)?;
+                        win32::click_normalized(hwnd, vx, vy, right)?;
                         if is_double {
                             thread::sleep(Duration::from_millis(45));
-                            win32::click_normalized(hwnd, x, y, right)?;
+                            win32::click_normalized(hwnd, vx, vy, right)?;
                         }
                         return Ok(());
                     }
                 }
                 if let Some(&(x, y)) = element_centers.get(eid) {
-                    win32::click_normalized(hwnd, x, y, right)?;
+                    let (vx, vy) = validate_norm_coords(x, y)?;
+                    win32::click_normalized(hwnd, vx, vy, right)?;
                     if is_double {
                         thread::sleep(Duration::from_millis(45));
-                        win32::click_normalized(hwnd, x, y, right)?;
+                        win32::click_normalized(hwnd, vx, vy, right)?;
                     }
                     return Ok(());
                 }
@@ -483,23 +552,27 @@ fn execute_native_step(
                     args.get("x").and_then(|v| v.as_f64()),
                     args.get("y").and_then(|v| v.as_f64()),
                 ) {
-                    win32::click_normalized(hwnd, x, y, right)?;
+                    let (vx, vy) = validate_norm_coords(x, y)?;
+                    win32::click_normalized(hwnd, vx, vy, right)?;
                     if is_double {
                         thread::sleep(Duration::from_millis(45));
-                        win32::click_normalized(hwnd, x, y, right)?;
+                        win32::click_normalized(hwnd, vx, vy, right)?;
                     }
                     return Ok(());
                 }
-                return Err(format!("element_id '{eid}' not in current UIA tree; pass normalized (x,y) coordinates"));
+                return Err(format!(
+                    "element_id '{eid}' not in current UIA tree; pass normalized (x,y) coordinates"
+                ));
             }
             if let (Some(x), Some(y)) = (
                 args.get("x").and_then(|v| v.as_f64()),
                 args.get("y").and_then(|v| v.as_f64()),
             ) {
-                win32::click_normalized(hwnd, x, y, right)?;
+                let (vx, vy) = validate_norm_coords(x, y)?;
+                win32::click_normalized(hwnd, vx, vy, right)?;
                 if is_double {
                     thread::sleep(Duration::from_millis(45));
-                    win32::click_normalized(hwnd, x, y, right)?;
+                    win32::click_normalized(hwnd, vx, vy, right)?;
                 }
                 return Ok(());
             }
@@ -512,8 +585,9 @@ fn execute_native_step(
                 .and_then(|v| v.as_str())
             {
                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
-                // Try lock-screen-proof COM ValuePattern::SetValue first when clearing/setting value
-                if (clear || tool.eq_ignore_ascii_case("set_value")) && win32::uia_set_value_focused(txt).is_ok() {
+                if (clear || tool.eq_ignore_ascii_case("set_value"))
+                    && win32::uia_set_value_focused(txt).is_ok()
+                {
                     return Ok(());
                 }
                 if clear {
@@ -522,8 +596,7 @@ fn execute_native_step(
                     let _ = win32::press_key_combo(hwnd, &[], "backspace");
                     thread::sleep(Duration::from_millis(40));
                 }
-                win32::type_unicode_text(hwnd, txt);
-                Ok(())
+                win32::type_unicode_text(hwnd, txt)
             } else {
                 Err("type_text requires 'text' or 'value'".to_string())
             }
@@ -536,6 +609,8 @@ fn execute_native_step(
                         mods.push(s.to_string());
                     }
                 }
+            } else if let Some(s) = args.get("modifiers").and_then(|v| v.as_str()) {
+                mods.push(s.to_string());
             }
             let key = args
                 .get("key")
@@ -549,11 +624,14 @@ fn execute_native_step(
                 .get("delta")
                 .or_else(|| args.get("amount"))
                 .and_then(|v| v.as_i64())
-                .unwrap_or(-3) as i32;
+                .unwrap_or(-3)
+                .clamp(-100, 100) as i32;
             let x = args.get("x").and_then(|v| v.as_f64());
             let y = args.get("y").and_then(|v| v.as_f64());
-            win32::scroll_wheel(hwnd, delta, x, y);
-            Ok(())
+            if let (Some(xv), Some(yv)) = (x, y) {
+                validate_norm_coords(xv, yv)?;
+            }
+            win32::scroll_wheel(hwnd, delta, x, y)
         }
         "restore_window" => {
             win32::restore_and_focus(hwnd);
@@ -567,11 +645,15 @@ fn execute_native_step(
             }
         }
         "wait" => {
-            let secs = args
+            let raw_secs = args
                 .get("seconds")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(default_wait_s)
-                .clamp(0.1, 10.0);
+                .unwrap_or(default_wait_s);
+            let secs = if raw_secs.is_finite() {
+                raw_secs.clamp(0.1, 10.0)
+            } else {
+                default_wait_s.clamp(0.1, 10.0)
+            };
             thread::sleep(Duration::from_secs_f64(secs));
             Ok(())
         }
@@ -590,6 +672,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut config_path: Option<PathBuf> = None;
     let mut model_override: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -602,7 +685,10 @@ fn main() {
                 model_override = Some(args[idx + 1].clone());
                 idx += 2;
             }
-            _ => break,
+            other => {
+                positional.push(other.to_string());
+                idx += 1;
+            }
         }
     }
 
@@ -614,8 +700,12 @@ fn main() {
         }
     };
 
-    let cmd = args.get(idx).map(|s| s.as_str()).unwrap_or("health");
-    let sub_args = if idx < args.len() { &args[idx + 1..] } else { &[] };
+    let cmd = positional.first().map(|s| s.as_str()).unwrap_or("health");
+    let sub_args = if positional.len() > 1 {
+        &positional[1..]
+    } else {
+        &[]
+    };
 
     let exit_code = match cmd {
         "health" => {
@@ -635,9 +725,18 @@ fn main() {
             let mut i = 0;
             while i < sub_args.len() {
                 match sub_args[i].as_str() {
-                    "--app" if i + 1 < sub_args.len() => { app = sub_args[i + 1].clone(); i += 2; }
-                    "--max-chars" if i + 1 < sub_args.len() => { max_chars = sub_args[i + 1].parse().ok(); i += 2; }
-                    "--raw-tree" => { raw_tree = true; i += 1; }
+                    "--app" if i + 1 < sub_args.len() => {
+                        app = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--max-chars" if i + 1 < sub_args.len() => {
+                        max_chars = sub_args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--raw-tree" => {
+                        raw_tree = true;
+                        i += 1;
+                    }
                     _ => i += 1,
                 }
             }
@@ -662,16 +761,34 @@ fn main() {
             let mut i = 0;
             while i < sub_args.len() {
                 match sub_args[i].as_str() {
-                    "--goal" if i + 1 < sub_args.len() => { goal = sub_args[i + 1].clone(); i += 2; }
-                    "--app" if i + 1 < sub_args.len() => { app = Some(sub_args[i + 1].clone()); i += 2; }
-                    "--max-steps" if i + 1 < sub_args.len() => { max_steps = sub_args[i + 1].parse().ok(); i += 2; }
-                    "--vision" if i + 1 < sub_args.len() => { vision = Some(sub_args[i + 1].clone()); i += 2; }
-                    "--dry-run" => { dry_run = true; i += 1; }
-                    "--ignore-safety-keywords" => { ignore_safety = true; i += 1; }
+                    "--goal" if i + 1 < sub_args.len() => {
+                        goal = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--app" if i + 1 < sub_args.len() => {
+                        app = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--max-steps" if i + 1 < sub_args.len() => {
+                        max_steps = sub_args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--vision" if i + 1 < sub_args.len() => {
+                        vision = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--ignore-safety-keywords" => {
+                        ignore_safety = true;
+                        i += 1;
+                    }
                     _ => i += 1,
                 }
             }
-            if goal.is_empty() {
+            if goal.trim().is_empty() {
                 eprintln!("Missing required --goal");
                 1
             } else {
@@ -693,7 +810,7 @@ fn main() {
         }
         "mcp" => mcp::serve_stdio(&cfg),
         _ => {
-            eprintln!("Usage: cua [--config PATH] [--model ID] <health|apps|state|run|mcp> [args...]");
+            eprintln!("Usage: cua-w [--config PATH] [--model ID] <health|apps|state|run|mcp> [args...]");
             1
         }
     };
@@ -730,20 +847,87 @@ mod tests {
     }
 
     #[test]
-    fn test_safety_gate() {
+    fn test_safety_gate_and_hotkey_canonicalization() {
         let cfg = load_config(Some(&project_root().join("config.example.json"))).unwrap();
         assert!(check_step_safety("press_key", &json!({"key": "r", "modifiers": ["win"]}), &cfg).is_some());
+        assert!(check_step_safety("press_key", &json!({"key": "r+win"}), &cfg).is_some());
         assert!(check_step_safety("press_key", &json!({"key": "F4", "modifiers": ["Alt"]}), &cfg).is_some());
         assert!(check_step_safety("open_app", &json!({"app": "1Password"}), &cfg).is_some());
         assert!(check_step_safety("press_key", &json!({"key": "l", "modifiers": ["ctrl"]}), &cfg).is_none());
+        assert_eq!(
+            config::normalize_hotkey(&["Alt".into(), "Control".into()], "Delete"),
+            "alt+ctrl+del"
+        );
     }
 
     #[test]
     fn test_png_and_base64() {
         let bgra = vec![255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
-        let png = png_enc::encode_bgra_to_png(&bgra, 2, 2);
+        let png = png_enc::encode_bgra_to_png(&bgra, 2, 2).unwrap();
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png_enc::encode_bgra_to_png(&bgra, 0, 2).is_err());
+        assert!(png_enc::encode_bgra_to_png(&bgra[..4], 2, 2).is_err());
         let b64 = png_enc::base64_encode(b"cua");
         assert_eq!(b64, "Y3Vh");
+    }
+
+    #[test]
+    fn test_localhost_http_and_ipv6_parsing() {
+        assert!(llm::parse_host_port_prefix("http://127.0.0.1:8080/v1", false).is_ok());
+        assert!(llm::parse_host_port_prefix("http://localhost:11434/v1", false).is_ok());
+        assert!(llm::parse_host_port_prefix("http://[::1]:8080/v1", false).is_ok());
+        assert!(llm::parse_host_port_prefix("http://10.0.0.5:8080/v1", false).is_err());
+        assert!(llm::parse_host_port_prefix("http://10.0.0.5:8080/v1", true).is_ok());
+        assert!(llm::parse_host_port_prefix("http://127.0.0.1:8080/v1\r\nX-Bad: 1", false).is_err());
+    }
+
+    #[test]
+    fn test_extract_json_with_think_and_chunked() {
+        let raw = "<think>planning {nested}</think>\nSure: {\"status\":\"done\",\"steps\":[]} trailing";
+        let v = llm::extract_json_object(raw).unwrap();
+        assert_eq!(v["status"], "done");
+
+        let chunked = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        assert_eq!(llm::decode_chunked(chunked).unwrap(), b"Wikipedia");
+        assert!(llm::decode_chunked(b"zz\r\nbad\r\n").is_err());
+    }
+
+    #[test]
+    fn test_redact_and_utf8_truncate() {
+        let redacted = redact_text("ok\ntoken: abc123\nsk-secretvalue\nkeep");
+        assert_eq!(redacted, "ok\n<REDACTED_LINE>\n<REDACTED_LINE>\nkeep");
+
+        let mut zh = "你好世界".to_string();
+        truncate_utf8(&mut zh, 5);
+        assert_eq!(zh, "你");
+    }
+
+    #[test]
+    fn test_mcp_protocol_compliance() {
+        let cfg = load_config(Some(&project_root().join("config.example.json"))).unwrap();
+        // Notification must produce no response
+        assert!(mcp::handle_rpc_line(&cfg, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        // Parse error
+        let pe = mcp::handle_rpc_line(&cfg, "{bad json").unwrap();
+        assert_eq!(pe["error"]["code"], -32700);
+        // Ping
+        let ping = mcp::handle_rpc_line(&cfg, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
+        assert_eq!(ping["id"], 1);
+        assert!(ping["result"].is_object());
+        // Initialize version negotiation
+        let init = mcp::handle_rpc_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":"req-1","method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        )
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        // Invalid params on empty goal
+        let bad_goal = mcp::handle_rpc_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cua_run_task","arguments":{"goal":"  "}}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_goal["error"]["code"], -32602);
     }
 }
