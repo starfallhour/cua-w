@@ -33,9 +33,9 @@ jobs:
         with:
           components: clippy
       - name: Clippy library and cross-platform tests
-        run: cargo clippy --locked --lib --tests -- -D warnings
+        run: cargo clippy --locked --lib --test unit_suite -- -D warnings
       - name: Run cross-platform unit tests
-        run: cargo test --locked --lib --tests
+        run: cargo test --locked --lib --test unit_suite
 
   supply-chain-audit:
     runs-on: ubuntu-latest

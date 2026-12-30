@@ -4,6 +4,7 @@ use crate::diff::prune_uia_tree;
 use crate::truncate_utf8;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::thread;
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -111,13 +112,24 @@ pub fn run_bench_with_backend<B: DesktopBackend>(
         let d_enum = t_enum.elapsed().as_secs_f64() * 1000.0;
 
         let t_obs = Instant::now();
-        let t_cap = Instant::now();
-        let (png, w, h) = backend.capture_window_png(win.hwnd)?;
-        let d_cap = t_cap.elapsed().as_secs_f64() * 1000.0;
-
-        let t_uia = Instant::now();
-        let uia = backend.walk_uia_tree(win.hwnd, win.rect, 1500)?;
-        let d_uia = t_uia.elapsed().as_secs_f64() * 1000.0;
+        let (cap_res, uia_res) = thread::scope(|s| {
+            let cap_handle = s.spawn(|| {
+                let t_cap = Instant::now();
+                let res = backend.capture_window_png(win.hwnd);
+                (res, t_cap.elapsed().as_secs_f64() * 1000.0)
+            });
+            let t_uia = Instant::now();
+            let uia = backend.walk_uia_tree(win.hwnd, win.rect, 1500);
+            let d_uia = t_uia.elapsed().as_secs_f64() * 1000.0;
+            let cap = cap_handle
+                .join()
+                .map_err(|_| "capture thread panicked".to_string());
+            (cap, (uia, d_uia))
+        });
+        let (cap_out, d_cap) = cap_res?;
+        let (png, w, h) = cap_out?;
+        let (uia_out, d_uia) = uia_res;
+        let uia = uia_out?;
 
         let t_prune = Instant::now();
         let clean = redact_text(&uia.tree_text);
@@ -153,6 +165,7 @@ pub fn run_bench_with_backend<B: DesktopBackend>(
         "window": win,
         "runs": opts.runs,
         "warmup": opts.warmup,
+        "parallel_observe": true,
         "last_image_size": [last_size.0, last_size.1],
         "last_png_bytes": last_png_bytes,
         "last_uia_nodes": last_uia_nodes,

@@ -31,7 +31,7 @@ pub struct UiaSnapshot {
 ///
 /// On Windows, [`Win32Backend`] delegates to native Win32/COM APIs.
 /// On any platform, [`MockBackend`] enables deterministic unit and benchmark tests.
-pub trait DesktopBackend {
+pub trait DesktopBackend: Sync {
     fn list_windows(&self) -> Vec<WindowInfo>;
 
     fn resolve_target_window(

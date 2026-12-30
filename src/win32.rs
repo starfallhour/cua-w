@@ -1,7 +1,12 @@
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(
+    non_snake_case,
+    non_camel_case_types,
+    dead_code,
+    clippy::upper_case_acronyms
+)]
 
-use crate::png_enc::encode_bgra_to_png;
 pub use crate::backend::{Rect as RECT, UiaSnapshot, WindowInfo};
+use crate::png_enc::encode_bgra_scaled_to_png;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -112,6 +117,15 @@ extern "system" {
     fn SetProcessDPIAware() -> BOOL;
     fn GetWindow(hWnd: HWND, uCmd: u32) -> HWND;
     fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    fn SendMessageTimeoutW(
+        hWnd: HWND,
+        Msg: u32,
+        wParam: usize,
+        lParam: isize,
+        fuFlags: u32,
+        uTimeout: u32,
+        lpdwResult: *mut usize,
+    ) -> isize;
 }
 
 pub fn init_dpi_awareness() {
@@ -209,11 +223,11 @@ type DwmGetWindowAttributeFn = unsafe extern "system" fn(
 fn dwm_get_window_attribute_fn() -> Option<DwmGetWindowAttributeFn> {
     static FN: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
-        let hmod = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        let hmod = LoadLibraryA(c"dwmapi.dll".as_ptr().cast::<u8>());
         if hmod == 0 {
             return None;
         }
-        let proc = GetProcAddress(hmod, b"DwmGetWindowAttribute\0".as_ptr());
+        let proc = GetProcAddress(hmod, c"DwmGetWindowAttribute".as_ptr().cast::<u8>());
         if proc.is_null() {
             return None;
         }
@@ -318,15 +332,24 @@ extern "system" fn enum_windows_cb(hwnd: HWND, lparam: isize) -> BOOL {
 pub fn list_windows() -> Vec<WindowInfo> {
     let mut wins: Vec<WindowInfo> = Vec::new();
     unsafe {
-        EnumWindows(enum_windows_cb, (&mut wins as *mut Vec<WindowInfo>) as isize);
+        EnumWindows(
+            enum_windows_cb,
+            (&mut wins as *mut Vec<WindowInfo>) as isize,
+        );
     }
     wins
 }
 
-pub fn resolve_target_window(app_query: &str, explicit_pid: Option<u32>) -> Result<WindowInfo, String> {
+pub fn resolve_target_window(
+    app_query: &str,
+    explicit_pid: Option<u32>,
+) -> Result<WindowInfo, String> {
     let wins = list_windows();
     if let Some(pid) = explicit_pid {
-        if let Some(w) = wins.iter().find(|w| w.pid == pid && w.title != "搜索栏" && w.title != "Search Bar") {
+        if let Some(w) = wins
+            .iter()
+            .find(|w| w.pid == pid && w.title != "搜索栏" && w.title != "Search Bar")
+        {
             return Ok(w.clone());
         }
     }
@@ -428,11 +451,23 @@ pub fn resolve_active_target(base: &WindowInfo) -> WindowInfo {
 
 pub fn restore_and_focus(hwnd: HWND) {
     unsafe {
-        if IsIconic(hwnd) != 0 {
+        let iconic = IsIconic(hwnd) != 0;
+        if !iconic && GetForegroundWindow() == hwnd {
+            return;
+        }
+        if iconic {
             ShowWindow(hwnd, 9); // SW_RESTORE
-            thread::sleep(Duration::from_millis(120));
+            for _ in 0..8 {
+                if IsIconic(hwnd) == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
         }
         let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return;
+        }
         let cur_tid = GetCurrentThreadId();
         let mut fg_pid: DWORD = 0;
         let fg_tid = if fg != 0 {
@@ -460,7 +495,40 @@ pub fn restore_and_focus(hwnd: HWND) {
         if fg_tid != 0 && fg_tid != cur_tid {
             AttachThreadInput(cur_tid, fg_tid, 0);
         }
-        thread::sleep(Duration::from_millis(60));
+        for _ in 0..6 {
+            if GetForegroundWindow() == hwnd {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Adaptive post-action settle: waits a brief compositor floor, then probes the target
+/// window's message queue with WM_NULL via SendMessageTimeoutW instead of blind sleeping.
+pub fn wait_window_idle(hwnd: HWND, max_wait_ms: u64) {
+    if max_wait_ms == 0 {
+        return;
+    }
+    let floor_ms = max_wait_ms.min(15);
+    thread::sleep(Duration::from_millis(floor_ms));
+    let rem_ms = max_wait_ms.saturating_sub(floor_ms);
+    if rem_ms == 0 || hwnd == 0 {
+        return;
+    }
+    const WM_NULL: u32 = 0x0000;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    let mut res: usize = 0;
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            rem_ms.min(u32::MAX as u64) as u32,
+            &mut res,
+        );
     }
 }
 
@@ -485,7 +553,7 @@ pub fn open_url_in_browser(hwnd: HWND, url: &str) -> Result<(), String> {
             return Err(format!("ShellExecuteW failed with code {rc}"));
         }
     }
-    thread::sleep(Duration::from_millis(250));
+    wait_window_idle(hwnd, 150);
     restore_and_focus(hwnd);
     Ok(())
 }
@@ -521,7 +589,17 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
         const SRCCOPY_CAPTUREBLT: DWORD = 0x00CC0020 | 0x40000000;
         let pw_ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT);
         if pw_ok == 0 {
-            BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, rect.left, rect.top, SRCCOPY_CAPTUREBLT);
+            BitBlt(
+                hdc_mem,
+                0,
+                0,
+                width,
+                height,
+                hdc_screen,
+                rect.left,
+                rect.top,
+                SRCCOPY_CAPTUREBLT,
+            );
         }
 
         // Deselect bitmap from memory DC before GetDIBits per Win32 GDI contract
@@ -558,7 +636,17 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
         // If PrintWindow returned a completely black frame, retry via BitBlt(SRCCOPY|CAPTUREBLT)
         if lines > 0 && pw_ok != 0 && is_all_black_bgra(&buf) {
             let old2 = SelectObject(hdc_mem, hbm);
-            BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, rect.left, rect.top, SRCCOPY_CAPTUREBLT);
+            BitBlt(
+                hdc_mem,
+                0,
+                0,
+                width,
+                height,
+                hdc_screen,
+                rect.left,
+                rect.top,
+                SRCCOPY_CAPTUREBLT,
+            );
             SelectObject(hdc_mem, old2);
             lines = GetDIBits(
                 hdc_mem,
@@ -579,36 +667,10 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
             return Err("GetDIBits returned 0 lines".to_string());
         }
 
-        // Downscale HiDPI (>1280px wide) captures to <=1280px for fast vision transport.
+        // Fused downscale (HiDPI >1280px -> <=1280px) + BGRA->RGB PNG encoding in one pass.
         // Normalized [0, 100] coordinates remain invariant under uniform scaling.
-        let src_w = width as u32;
-        let src_h = height as u32;
         const MAX_W: u32 = 1280;
-        let (final_buf, out_w, out_h) = if src_w > MAX_W {
-            let dst_w = MAX_W;
-            let dst_h = ((src_h as u64 * dst_w as u64) / src_w as u64).max(1) as u32;
-            let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-            for y in 0..dst_h {
-                let sy = ((y as u64 * src_h as u64) / dst_h as u64).min((src_h - 1) as u64) as usize;
-                let src_row = sy * (src_w as usize) * 4;
-                let dst_row = (y as usize) * (dst_w as usize) * 4;
-                for x in 0..dst_w {
-                    let sx = ((x as u64 * src_w as u64) / dst_w as u64).min((src_w - 1) as u64) as usize;
-                    let si = src_row + sx * 4;
-                    let di = dst_row + (x as usize) * 4;
-                    dst[di] = buf[si];
-                    dst[di + 1] = buf[si + 1];
-                    dst[di + 2] = buf[si + 2];
-                    dst[di + 3] = buf[si + 3];
-                }
-            }
-            (dst, dst_w, dst_h)
-        } else {
-            (buf, src_w, src_h)
-        };
-
-        let png = encode_bgra_to_png(&final_buf, out_w, out_h)?;
-        Ok((png, out_w, out_h))
+        encode_bgra_scaled_to_png(&buf, width as u32, height as u32, MAX_W)
     }
 }
 
@@ -721,7 +783,10 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             &mut uia_ptr,
         );
         if hr < 0 || uia_ptr.is_null() {
-            return Err(format!("CoCreateInstance(IUIAutomation) failed: 0x{:08X}", hr as u32));
+            return Err(format!(
+                "CoCreateInstance(IUIAutomation) failed: 0x{:08X}",
+                hr as u32
+            ));
         }
         let uia = uia_ptr as *mut ComObj;
 
@@ -732,7 +797,10 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
         let hr_root = elem_from_hwnd(uia, hwnd, &mut root_elem);
         if hr_root < 0 || root_elem.is_null() {
             com_release(uia);
-            return Err(format!("ElementFromHandle failed: 0x{:08X}", hr_root as u32));
+            return Err(format!(
+                "ElementFromHandle failed: 0x{:08X}",
+                hr_root as u32
+            ));
         }
 
         // IUIAutomation::get_ControlViewWalker is vtable index 14
@@ -743,14 +811,23 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
         if hr_w < 0 || walker.is_null() {
             com_release(root_elem);
             com_release(uia);
-            return Err(format!("get_ControlViewWalker failed: 0x{:08X}", hr_w as u32));
+            return Err(format!(
+                "get_ControlViewWalker failed: 0x{:08X}",
+                hr_w as u32
+            ));
         }
 
         // IUIAutomationTreeWalker: GetFirstChildElement = 4, GetNextSiblingElement = 6
-        let get_first_child: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-            std::mem::transmute(*(*walker).vtable.add(4));
-        let get_next_sibling: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-            std::mem::transmute(*(*walker).vtable.add(6));
+        let get_first_child: extern "system" fn(
+            *mut ComObj,
+            *mut ComObj,
+            *mut *mut ComObj,
+        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
+        let get_next_sibling: extern "system" fn(
+            *mut ComObj,
+            *mut ComObj,
+            *mut *mut ComObj,
+        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
 
         let win_w = (win_rect.right - win_rect.left).max(1) as f64;
         let win_h = (win_rect.bottom - win_rect.top).max(1) as f64;
@@ -797,29 +874,50 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             let valid_box = (r.right - r.left) > 2 && (r.bottom - r.top) > 2;
             let is_interactive = matches!(
                 role,
-                "Button" | "Link" | "Edit" | "ComboBox" | "CheckBox" | "RadioButton"
-                    | "MenuItem" | "TabItem" | "ListItem" | "TreeItem" | "Document"
+                "Button"
+                    | "Link"
+                    | "Edit"
+                    | "ComboBox"
+                    | "CheckBox"
+                    | "RadioButton"
+                    | "MenuItem"
+                    | "TabItem"
+                    | "ListItem"
+                    | "TreeItem"
+                    | "Document"
             );
 
             // Skip noisy browser TabItems outside Document so 30 open tabs never flood the UIA budget
-            let skip_chrome_noise = !in_doc && matches!(role, "TabItem" | "Tab") && chrome_lines.len() >= 15;
+            let skip_chrome_noise =
+                !in_doc && matches!(role, "TabItem" | "Tab") && chrome_lines.len() >= 15;
             if !skip_chrome_noise && (is_interactive || !name.trim().is_empty()) {
                 let short_name: String = name.trim().chars().take(80).collect();
                 let indent = " ".repeat(depth.min(4));
-                let target_vec = if in_doc { &mut doc_lines } else { &mut chrome_lines };
+                let target_vec = if in_doc {
+                    &mut doc_lines
+                } else {
+                    &mut chrome_lines
+                };
                 if valid_box && (is_interactive || !short_name.is_empty()) {
                     elem_seq += 1;
                     let eid = format!("e{elem_seq}");
-                    let cx = ((((r.left + r.right) as f64 / 2.0) - win_rect.left as f64) / win_w * 100.0)
+                    let cx = ((((r.left + r.right) as f64 / 2.0) - win_rect.left as f64) / win_w
+                        * 100.0)
                         .clamp(0.0, 100.0);
-                    let cy = ((((r.top + r.bottom) as f64 / 2.0) - win_rect.top as f64) / win_h * 100.0)
+                    let cy = ((((r.top + r.bottom) as f64 / 2.0) - win_rect.top as f64) / win_h
+                        * 100.0)
                         .clamp(0.0, 100.0);
                     centers.insert(eid.clone(), (cx, cy));
-                    screen_pts.insert(eid.clone(), ((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+                    screen_pts.insert(
+                        eid.clone(),
+                        ((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+                    );
                     if short_name.is_empty() {
                         target_vec.push(format!("{indent}[{eid}] {role} ({cx:.1},{cy:.1})"));
                     } else {
-                        target_vec.push(format!("{indent}[{eid}] {role} \"{short_name}\" ({cx:.1},{cy:.1})"));
+                        target_vec.push(format!(
+                            "{indent}[{eid}] {role} \"{short_name}\" ({cx:.1},{cy:.1})"
+                        ));
                     }
                 } else if !short_name.is_empty() {
                     target_vec.push(format!("{indent}{role} \"{short_name}\""));
@@ -832,7 +930,10 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
                     let mut children: Vec<*mut ComObj> = Vec::new();
                     let mut cur = child;
                     let mut sib_count = 0usize;
-                    while !cur.is_null() && sib_count < 120 && visited + queue.len() + children.len() < max_nodes {
+                    while !cur.is_null()
+                        && sib_count < 120
+                        && visited + queue.len() + children.len() < max_nodes
+                    {
                         let mut next: *mut ComObj = null_mut();
                         let _ = get_next_sibling(walker, cur, &mut next);
                         children.push(cur);
@@ -870,7 +971,10 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             if doc_lines.len() > 200 {
                 let tail_start = doc_lines.len() - 100;
                 lines.extend(doc_lines[..100].iter().cloned());
-                lines.push(format!("... [skipped {} middle DOM lines] ...", tail_start - 100));
+                lines.push(format!(
+                    "... [skipped {} middle DOM lines] ...",
+                    tail_start - 100
+                ));
                 lines.extend(doc_lines[tail_start..].iter().cloned());
             } else {
                 lines.extend(doc_lines);
@@ -967,10 +1071,16 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
             com_release(uia);
             return Err("get_ControlViewWalker failed".to_string());
         }
-        let get_first_child: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-            std::mem::transmute(*(*walker).vtable.add(4));
-        let get_next_sibling: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-            std::mem::transmute(*(*walker).vtable.add(6));
+        let get_first_child: extern "system" fn(
+            *mut ComObj,
+            *mut ComObj,
+            *mut *mut ComObj,
+        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
+        let get_next_sibling: extern "system" fn(
+            *mut ComObj,
+            *mut ComObj,
+            *mut *mut ComObj,
+        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
 
         let mut best_inter: (*mut ComObj, i64, i32) = (null_mut(), i64::MAX, 0);
         let mut best_any: (*mut ComObj, i64, i32) = (null_mut(), i64::MAX, 0);
@@ -996,7 +1106,13 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
             let in_doc = parent_in_doc || ct == 50030;
             let w = (r.right - r.left) as i64;
             let h = (r.bottom - r.top) as i64;
-            if w > 2 && h > 2 && px >= r.left - 4 && px <= r.right + 4 && py >= r.top - 4 && py <= r.bottom + 4 {
+            if w > 2
+                && h > 2
+                && px >= r.left - 4
+                && px <= r.right + 4
+                && py >= r.top - 4
+                && py <= r.bottom + 4
+            {
                 let area = w * h;
                 let is_inter = matches!(
                     ct,
@@ -1023,7 +1139,10 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
                     let mut children: Vec<*mut ComObj> = Vec::new();
                     let mut cur = child;
                     let mut sib_count = 0usize;
-                    while !cur.is_null() && sib_count < 120 && visited + queue.len() + children.len() < max_nodes {
+                    while !cur.is_null()
+                        && sib_count < 120
+                        && visited + queue.len() + children.len() < max_nodes
+                    {
                         let mut next: *mut ComObj = null_mut();
                         let _ = get_next_sibling(walker, cur, &mut next);
                         children.push(cur);
@@ -1093,8 +1212,11 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
                 if succeeded {
                     break;
                 }
-                let get_parent: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-                    std::mem::transmute(*(*walker).vtable.add(3));
+                let get_parent: extern "system" fn(
+                    *mut ComObj,
+                    *mut ComObj,
+                    *mut *mut ComObj,
+                ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(3));
                 let mut parent: *mut ComObj = null_mut();
                 let hr_p = get_parent(walker, cur_elem, &mut parent);
                 com_release(cur_elem);
@@ -1180,8 +1302,11 @@ pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
                 break;
             }
             // IUIAutomationTreeWalker::GetParentElement is vtable index 3
-            let get_parent: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-                std::mem::transmute(*(*walker).vtable.add(3));
+            let get_parent: extern "system" fn(
+                *mut ComObj,
+                *mut ComObj,
+                *mut *mut ComObj,
+            ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(3));
             let mut parent: *mut ComObj = null_mut();
             let hr_p = get_parent(walker, cur_elem, &mut parent);
             com_release(cur_elem);
@@ -1231,23 +1356,33 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
             let px = (packed & 0xFFFF_FFFF) as u32 as i32;
             let py = (packed >> 32) as u32 as i32;
             if last_hwnd != 0 {
-                let elem_from_hwnd: extern "system" fn(*mut ComObj, HWND, *mut *mut ComObj) -> HRESULT =
-                    std::mem::transmute(*(*uia).vtable.add(6));
+                let elem_from_hwnd: extern "system" fn(
+                    *mut ComObj,
+                    HWND,
+                    *mut *mut ComObj,
+                ) -> HRESULT = std::mem::transmute(*(*uia).vtable.add(6));
                 let get_walker: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
                     std::mem::transmute(*(*uia).vtable.add(14));
                 let mut root_elem: *mut ComObj = null_mut();
                 let mut walker: *mut ComObj = null_mut();
-                let got_root = elem_from_hwnd(uia, last_hwnd, &mut root_elem) >= 0 && !root_elem.is_null();
+                let got_root =
+                    elem_from_hwnd(uia, last_hwnd, &mut root_elem) >= 0 && !root_elem.is_null();
                 let got_walker = got_root && get_walker(uia, &mut walker) >= 0 && !walker.is_null();
                 if got_root && !got_walker {
                     com_release(root_elem);
                     root_elem = null_mut();
                 }
                 if got_walker {
-                    let get_first_child: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-                        std::mem::transmute(*(*walker).vtable.add(4));
-                    let get_next_sibling: extern "system" fn(*mut ComObj, *mut ComObj, *mut *mut ComObj) -> HRESULT =
-                        std::mem::transmute(*(*walker).vtable.add(6));
+                    let get_first_child: extern "system" fn(
+                        *mut ComObj,
+                        *mut ComObj,
+                        *mut *mut ComObj,
+                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
+                    let get_next_sibling: extern "system" fn(
+                        *mut ComObj,
+                        *mut ComObj,
+                        *mut *mut ComObj,
+                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
                     let mut best_edit: (*mut ComObj, i64) = (null_mut(), i64::MAX);
                     let mut queue: VecDeque<(*mut ComObj, usize, bool)> = VecDeque::new();
                     queue.push_back((root_elem, 0, false));
@@ -1269,7 +1404,14 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
                         let in_doc = parent_in_doc || ct == 50030;
                         let w = (r.right - r.left) as i64;
                         let h = (r.bottom - r.top) as i64;
-                        if ct == 50004 && w > 2 && h > 2 && px >= r.left - 8 && px <= r.right + 8 && py >= r.top - 8 && py <= r.bottom + 8 {
+                        if ct == 50004
+                            && w > 2
+                            && h > 2
+                            && px >= r.left - 8
+                            && px <= r.right + 8
+                            && py >= r.top - 8
+                            && py <= r.bottom + 8
+                        {
                             let area = w * h;
                             if area < best_edit.1 {
                                 if !best_edit.0.is_null() {
@@ -1285,7 +1427,10 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
                                 let mut children: Vec<*mut ComObj> = Vec::new();
                                 let mut c = child;
                                 let mut sib = 0usize;
-                                while !c.is_null() && sib < 120 && visited + queue.len() + children.len() < 1400 {
+                                while !c.is_null()
+                                    && sib < 120
+                                    && visited + queue.len() + children.len() < 1400
+                                {
                                     let mut next: *mut ComObj = null_mut();
                                     let _ = get_next_sibling(walker, c, &mut next);
                                     children.push(c);
@@ -1338,7 +1483,10 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
             if hr_v >= 0 {
                 Ok(())
             } else {
-                Err(format!("ValuePattern::SetValue failed: 0x{:08X}", hr_v as u32))
+                Err(format!(
+                    "ValuePattern::SetValue failed: 0x{:08X}",
+                    hr_v as u32
+                ))
             }
         } else {
             Err("Focused element has no ValuePattern".to_string())
@@ -1351,7 +1499,9 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
 
 pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Result<(), String> {
     restore_and_focus(hwnd);
-    if !right_click && (uia_invoke_in_hwnd(hwnd, px, py).is_ok() || uia_invoke_at_point(px, py).is_ok()) {
+    if !right_click
+        && (uia_invoke_in_hwnd(hwnd, px, py).is_ok() || uia_invoke_at_point(px, py).is_ok())
+    {
         return Ok(());
     }
     unsafe {
@@ -1392,7 +1542,10 @@ pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Resul
                     dx: abs_x,
                     dy: abs_y,
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwFlags: MOUSEEVENTF_MOVE
+                        | down_flag
+                        | MOUSEEVENTF_ABSOLUTE
+                        | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -1405,7 +1558,10 @@ pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Resul
                     dx: abs_x,
                     dy: abs_y,
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwFlags: MOUSEEVENTF_MOVE
+                        | up_flag
+                        | MOUSEEVENTF_ABSOLUTE
+                        | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -1418,13 +1574,20 @@ pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Resul
             s2 = SendInput(1, &up_inp, size_of::<INPUT>() as i32);
         }
         if s0 == 0 || s1 == 0 || s2 == 0 {
-            return Err(format!("SendInput blocked (sent={s0},{s1},{s2}; possible UIPI or locked desktop)"));
+            return Err(format!(
+                "SendInput blocked (sent={s0},{s1},{s2}; possible UIPI or locked desktop)"
+            ));
         }
     }
     Ok(())
 }
 
-pub fn click_normalized(hwnd: HWND, x_norm: f64, y_norm: f64, right_click: bool) -> Result<(), String> {
+pub fn click_normalized(
+    hwnd: HWND,
+    x_norm: f64,
+    y_norm: f64,
+    right_click: bool,
+) -> Result<(), String> {
     let mut rect = RECT::default();
     unsafe {
         if GetWindowRect(hwnd, &mut rect) == 0 {
@@ -1436,7 +1599,12 @@ pub fn click_normalized(hwnd: HWND, x_norm: f64, y_norm: f64, right_click: bool)
     click_screen_pt(hwnd, px, py, right_click)
 }
 
-pub fn scroll_wheel(hwnd: HWND, clicks: i32, x_norm: Option<f64>, y_norm: Option<f64>) -> Result<(), String> {
+pub fn scroll_wheel(
+    hwnd: HWND,
+    clicks: i32,
+    x_norm: Option<f64>,
+    y_norm: Option<f64>,
+) -> Result<(), String> {
     restore_and_focus(hwnd);
     unsafe {
         let mut rect = RECT::default();
@@ -1460,7 +1628,9 @@ pub fn scroll_wheel(hwnd: HWND, clicks: i32, x_norm: Option<f64>, y_norm: Option
         };
         let sent = SendInput(1, &inp, size_of::<INPUT>() as i32);
         if sent == 0 {
-            return Err("SendInput blocked during scroll (possible UIPI or locked desktop)".to_string());
+            return Err(
+                "SendInput blocked during scroll (possible UIPI or locked desktop)".to_string(),
+            );
         }
     }
     Ok(())
@@ -1496,7 +1666,13 @@ pub fn type_unicode_text(hwnd: HWND, text: &str) -> Result<(), String> {
         });
     }
     if !inputs.is_empty() {
-        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
         if sent < inputs.len() as u32 {
             return Err(format!(
                 "SendInput blocked during type_text (sent {sent}/{}; possible UIPI or locked desktop)",
@@ -1597,7 +1773,11 @@ pub fn press_key_combo(hwnd: HWND, modifiers: &[String], key: &str) -> Result<()
 
     let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
     for &vk in &vks {
-        let ext = if is_extended_vk(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        let ext = if is_extended_vk(vk) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
             u: INPUT_UNION {
@@ -1613,7 +1793,11 @@ pub fn press_key_combo(hwnd: HWND, modifiers: &[String], key: &str) -> Result<()
     }
     let mut keyups: Vec<INPUT> = Vec::with_capacity(vks.len());
     for &vk in vks.iter().rev() {
-        let ext = if is_extended_vk(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        let ext = if is_extended_vk(vk) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
         let up = INPUT {
             r#type: INPUT_KEYBOARD,
             u: INPUT_UNION {
@@ -1629,10 +1813,20 @@ pub fn press_key_combo(hwnd: HWND, modifiers: &[String], key: &str) -> Result<()
         inputs.push(up);
         keyups.push(up);
     }
-    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
     if sent < inputs.len() as u32 {
         unsafe {
-            let _ = SendInput(keyups.len() as u32, keyups.as_ptr(), size_of::<INPUT>() as i32);
+            let _ = SendInput(
+                keyups.len() as u32,
+                keyups.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
         }
         return Err(format!(
             "SendInput blocked during press_key (sent {sent}/{}; possible UIPI or locked desktop)",

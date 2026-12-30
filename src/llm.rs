@@ -1,5 +1,5 @@
 use crate::config::{redact_text, resolve_api_key, CuaConfig};
-use crate::png_enc::base64_encode;
+use crate::png_enc::base64_encode_with_prefix;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
@@ -167,12 +167,10 @@ fn http_request(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
 
-    let is_chunked = header_str
-        .lines()
-        .any(|l| {
-            let low = l.to_lowercase();
-            low.starts_with("transfer-encoding:") && low.contains("chunked")
-        });
+    let is_chunked = header_str.lines().any(|l| {
+        let low = l.to_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
     let decoded = if is_chunked {
         decode_chunked(body_bytes)?
     } else {
@@ -263,10 +261,10 @@ pub fn call_llm_vision(
     let mut user_content = vec![json!({"type": "text", "text": user_text})];
     if let Some(png) = png_bytes {
         if cfg.include_screenshot && !png.is_empty() {
-            let b64 = base64_encode(png);
+            let data_url = base64_encode_with_prefix("data:image/png;base64,", png);
             user_content.push(json!({
                 "type": "image_url",
-                "image_url": { "url": format!("data:image/png;base64,{b64}") }
+                "image_url": { "url": data_url }
             }));
         }
     }

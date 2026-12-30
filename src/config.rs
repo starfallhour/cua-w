@@ -40,30 +40,66 @@ impl Default for EfficiencyConfig {
     }
 }
 
-fn default_vision_mode() -> String { "auto".to_string() }
-fn default_min_uia_chars() -> usize { 300 }
-fn default_true() -> bool { true }
-fn default_ui_max_chars() -> usize { 5000 }
-fn default_diff_thresh() -> f64 { 0.55 }
-fn default_max_batch() -> usize { 6 }
-fn default_api_url() -> String { "http://127.0.0.1:8080/v1".to_string() }
-fn default_caller_keys() -> String { String::new() }
-fn default_caller_name() -> String { String::new() }
-fn default_model() -> String { "gpt-4o-mini".to_string() }
-fn default_temp() -> f64 { 0.1 }
-fn default_max_tokens() -> u32 { 512 }
-fn default_timeout() -> u64 { 60 }
-fn default_app() -> String { "Microsoft Edge".to_string() }
-fn default_max_steps() -> usize { 15 }
-fn default_step_delay() -> f64 { 0.5 }
-fn default_batch_delay() -> f64 { 0.12 }
+fn default_vision_mode() -> String {
+    "auto".to_string()
+}
+fn default_min_uia_chars() -> usize {
+    300
+}
+fn default_true() -> bool {
+    true
+}
+fn default_ui_max_chars() -> usize {
+    5000
+}
+fn default_diff_thresh() -> f64 {
+    0.55
+}
+fn default_max_batch() -> usize {
+    6
+}
+fn default_api_url() -> String {
+    "http://127.0.0.1:8080/v1".to_string()
+}
+fn default_caller_keys() -> String {
+    String::new()
+}
+fn default_caller_name() -> String {
+    String::new()
+}
+fn default_model() -> String {
+    "gpt-4o-mini".to_string()
+}
+fn default_temp() -> f64 {
+    0.1
+}
+fn default_max_tokens() -> u32 {
+    512
+}
+fn default_timeout() -> u64 {
+    60
+}
+fn default_app() -> String {
+    "Microsoft Edge".to_string()
+}
+fn default_max_steps() -> usize {
+    15
+}
+fn default_step_delay() -> f64 {
+    0.15
+}
+fn default_batch_delay() -> f64 {
+    0.04
+}
 fn default_shots_dir() -> String {
     env::temp_dir()
         .join("cua-w-shots")
         .to_string_lossy()
         .to_string()
 }
-fn default_prompt_file() -> String { "prompts/system_prompt.md".to_string() }
+fn default_prompt_file() -> String {
+    "prompts/system_prompt.md".to_string()
+}
 
 fn default_safety_stop_keywords() -> Vec<String> {
     [
@@ -217,7 +253,9 @@ pub fn resolve_api_key(cfg: &CuaConfig) -> String {
         if let Ok(raw) = fs::read_to_string(&cfg.caller_keys_path) {
             if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
                 for item in items {
-                    if item.get("name").and_then(|v| v.as_str()) == Some(cfg.caller_key_name.as_str()) {
+                    if item.get("name").and_then(|v| v.as_str())
+                        == Some(cfg.caller_key_name.as_str())
+                    {
                         if let Some(sec) = item.get("secret").and_then(|v| v.as_str()) {
                             let t = sec.trim();
                             if !t.is_empty() {
@@ -358,7 +396,10 @@ pub fn check_step_safety(tool: &str, args: &Value, cfg: &CuaConfig) -> Option<St
             return Some(format!("Blocked dangerous hotkey '{hk}'"));
         }
     }
-    if matches!(t.as_str(), "open_app" | "launch_app" | "click" | "type_text") {
+    if matches!(
+        t.as_str(),
+        "open_app" | "launch_app" | "click" | "type_text"
+    ) {
         let target = args
             .get("app")
             .or_else(|| args.get("name"))

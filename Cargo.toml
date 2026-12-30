@@ -1,6 +1,6 @@
 [package]
 name = "cua-w"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "Tiny native Rust Windows CUA engine (Win32 UIA + PrintWindow + SendInput + OpenAI-compatible Vision + stdio MCP)"

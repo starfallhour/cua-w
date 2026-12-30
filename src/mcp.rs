@@ -151,7 +151,10 @@ pub fn handle_rpc_line(cfg: &CuaConfig, trimmed: &str) -> Option<Value> {
                     "error": {"code": -32602, "message": "Invalid params: missing tool name"}
                 }));
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             if !args.is_object() {
                 return Some(json!({
                     "jsonrpc": "2.0",
@@ -212,14 +215,18 @@ fn dispatch_tool(cfg: &CuaConfig, name: &str, args: &Value) -> (bool, Vec<Value>
             let (ok, val) = exec_health_json(cfg, None);
             (
                 !ok,
-                vec![json!({"type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default()})],
+                vec![
+                    json!({"type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default()}),
+                ],
             )
         }
         "cua_list_apps" => {
             let val = exec_apps_json();
             (
                 false,
-                vec![json!({"type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default()})],
+                vec![
+                    json!({"type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default()}),
+                ],
             )
         }
         "cua_get_state" => {
@@ -282,7 +289,9 @@ fn dispatch_tool(cfg: &CuaConfig, name: &str, args: &Value) -> (bool, Vec<Value>
             let (code, val) = exec_run_task(cfg, opts);
             (
                 code != 0 && code != 2,
-                vec![json!({"type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default()})],
+                vec![
+                    json!({"type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default()}),
+                ],
             )
         }
         _ => (

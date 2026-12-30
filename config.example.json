@@ -9,8 +9,8 @@
   "http_timeout_s": 30,
   "default_app": "Microsoft Edge",
   "max_steps": 15,
-  "step_delay_s": 0.5,
-  "batch_step_delay_s": 0.12,
+  "step_delay_s": 0.15,
+  "batch_step_delay_s": 0.04,
   "shots_dir": "",
   "efficiency": {
     "vision_mode": "auto",

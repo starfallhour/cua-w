@@ -17,7 +17,7 @@ On a 25-tab Microsoft Edge window (Windows 11):
 
 ## Key Features
 
-- **Minimal dependency footprint** — raw Win32/COM FFI, custom PNG encoder, and built-in HTTP/1.1 client for any local OpenAI-compatible vision endpoint (`llama-server`, `vllm`, `ollama`, or local proxy).
+- **Minimal dependency footprint** — raw Win32/COM FFI, custom single-pass downscale + PNG encoder (256-entry CRC32 LUT), parallel UIA + screenshot observation, adaptive window settle, and built-in HTTP/1.1 client for any local OpenAI-compatible vision endpoint (`llama-server`, `vllm`, `ollama`, or local proxy).
 - **Token-efficient observation** — UIA tree pruning, screen diff gating, and `vision_mode: "auto"` to skip screenshots when the text tree already carries enough signal.
 - **Built-in safety guardrails** — blocks dangerous hotkeys (`win+r`, `alt+f4`, `ctrl+alt+del`, etc.), sensitive apps (password managers, `regedit`, `taskmgr`), and stops on CAPTCHA/2FA keywords.
 - **stdio MCP server** — mount `cua-w.exe mcp` directly inside Claude Code, Codex, Cursor, or any MCP client.

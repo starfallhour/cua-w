@@ -15,6 +15,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,44 @@ pub struct RunOpts {
     pub vision: Option<String>,
     pub dry_run: bool,
     pub ignore_safety_keywords: bool,
+}
+
+struct AsyncFileWriter {
+    tx: Option<mpsc::Sender<(PathBuf, Vec<u8>)>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AsyncFileWriter {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<(PathBuf, Vec<u8>)>();
+        let handle = thread::spawn(move || {
+            while let Ok((path, bytes)) = rx.recv() {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&path, &bytes);
+            }
+        });
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn write(&self, path: PathBuf, bytes: Vec<u8>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send((path, bytes));
+        }
+    }
+}
+
+impl Drop for AsyncFileWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn unix_ms() -> u128 {
@@ -42,11 +81,10 @@ pub fn exec_health_json(cfg: &CuaConfig, model_override: Option<&str>) -> (bool,
     let wins = win32::list_windows();
     let win32_ms = t0.elapsed().as_millis() as u64;
     let target_model = model_override.unwrap_or(&cfg.model);
-    let (llm_ok, model_count, model_avail, llm_err) =
-        match check_llm_models(cfg, target_model) {
-            Ok((cnt, avail)) => (true, cnt, avail, String::new()),
-            Err(e) => (false, 0, false, e),
-        };
+    let (llm_ok, model_count, model_avail, llm_err) = match check_llm_models(cfg, target_model) {
+        Ok((cnt, avail)) => (true, cnt, avail, String::new()),
+        Err(e) => (false, 0, false, e),
+    };
     let val = json!({
         "engine": "rust-native-win32",
         "version": env!("CARGO_PKG_VERSION"),
@@ -82,40 +120,47 @@ pub fn exec_state_with_png(
 ) -> Result<(Value, Vec<u8>), String> {
     let t0 = Instant::now();
     let win = win32::resolve_target_window(app, None)?;
-    let t_cap = Instant::now();
-    let (png, w, h) = win32::capture_window_png(win.hwnd)?;
-    let cap_ms = t_cap.elapsed().as_millis() as u64;
+    let ((cap_res, cap_ms), (uia, uia_ms)) = thread::scope(|s| {
+        let cap_handle = s.spawn(|| {
+            let t_cap = Instant::now();
+            let res = win32::capture_window_png(win.hwnd);
+            (res, t_cap.elapsed().as_millis() as u64)
+        });
+        let t_uia = Instant::now();
+        let uia = win32::walk_uia_tree(win.hwnd, win.rect, 1500).unwrap_or_default();
+        let uia_ms = t_uia.elapsed().as_millis() as u64;
+        let cap = cap_handle
+            .join()
+            .unwrap_or_else(|_| (Err("capture thread panicked".to_string()), 0));
+        (cap, (uia, uia_ms))
+    });
+    let (png, w, h) = cap_res?;
 
     let shots_dir = cfg.effective_shots_dir();
-    let _ = fs::create_dir_all(&shots_dir);
     let img_path = shots_dir.join(format!("state_{}_{}.png", unix_ms(), std::process::id()));
-    let _ = fs::write(&img_path, &png);
-
-    let t_uia = Instant::now();
-    let uia = win32::walk_uia_tree(win.hwnd, win.rect, 1500).unwrap_or_else(|_| {
-        win32::UiaSnapshot {
-            tree_text: String::new(),
-            element_centers: Default::default(),
-            element_screen_pts: Default::default(),
-            node_count: 0,
-        }
-    });
-    let uia_ms = t_uia.elapsed().as_millis() as u64;
-
     let max_chars = max_chars_override.unwrap_or(cfg.efficiency.ui_tree_max_chars);
-    let clean_raw = redact_text(&uia.tree_text);
-    let (tree_out, stats) = if !raw_tree && cfg.efficiency.prune_uia_tree {
-        prune_uia_tree(&clean_raw, max_chars)
-    } else {
-        let mut s = clean_raw.clone();
-        truncate_utf8(&mut s, max_chars);
-        let st = diff::PruneStats {
-            raw_chars: clean_raw.len(),
-            pruned_chars: s.len(),
-            saved_pct: 0,
+
+    let (tree_out, stats) = thread::scope(|s| {
+        let write_handle = s.spawn(|| {
+            let _ = fs::create_dir_all(&shots_dir);
+            let _ = fs::write(&img_path, &png);
+        });
+        let clean_raw = redact_text(&uia.tree_text);
+        let out = if !raw_tree && cfg.efficiency.prune_uia_tree {
+            prune_uia_tree(&clean_raw, max_chars)
+        } else {
+            let mut st_str = clean_raw.clone();
+            truncate_utf8(&mut st_str, max_chars);
+            let st = diff::PruneStats {
+                raw_chars: clean_raw.len(),
+                pruned_chars: st_str.len(),
+                saved_pct: 0,
+            };
+            (st_str, st)
         };
-        (s, st)
-    };
+        let _ = write_handle.join();
+        out
+    });
 
     let val = json!({
         "ok": true,
@@ -160,7 +205,10 @@ fn normalize_steps(decision: &Value, max_batch: usize) -> Vec<(String, Value)> {
     }
     if let Some(tool) = decision.get("tool").and_then(|v| v.as_str()) {
         if !tool.eq_ignore_ascii_case("none") {
-            let args = decision.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = decision
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             out.push((tool.to_string(), args));
         }
     }
@@ -197,6 +245,7 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
     let run_dir = cfg.effective_shots_dir().join(&run_id);
     let _ = fs::create_dir_all(&run_dir);
     let trace_path = run_dir.join("trace.jsonl");
+    let shot_writer = AsyncFileWriter::new();
 
     let mut models_to_try = vec![model.clone()];
     for m in &cfg.fallback_models {
@@ -236,14 +285,24 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
             break;
         }
 
-        let uia = win32::walk_uia_tree(active_win.hwnd, active_win.rect, 1500).unwrap_or_else(|_| {
-            win32::UiaSnapshot {
-                tree_text: String::new(),
-                element_centers: Default::default(),
-                element_screen_pts: Default::default(),
-                node_count: 0,
-            }
-        });
+        let predict_img = cfg.include_screenshot
+            && (vision_mode == "always" || (vision_mode != "never" && force_vision_next));
+        let (uia, pre_cap) = if predict_img {
+            thread::scope(|s| {
+                let cap_handle = s.spawn(|| win32::capture_window_png(active_win.hwnd));
+                let uia = win32::walk_uia_tree(active_win.hwnd, active_win.rect, 1500)
+                    .unwrap_or_default();
+                let cap = cap_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("capture thread panicked".to_string()));
+                (uia, Some(cap))
+            })
+        } else {
+            (
+                win32::walk_uia_tree(active_win.hwnd, active_win.rect, 1500).unwrap_or_default(),
+                None,
+            )
+        };
         let raw_ui = redact_text(&uia.tree_text);
 
         if !opts.ignore_safety_keywords {
@@ -301,10 +360,11 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
         force_vision_next = false;
 
         let png_opt = if send_img {
-            match win32::capture_window_png(active_win.hwnd) {
+            let cap_result = pre_cap.unwrap_or_else(|| win32::capture_window_png(active_win.hwnd));
+            match cap_result {
                 Ok((png, _, _)) => {
                     let img_file = run_dir.join(format!("turn_{turn:02}.png"));
-                    let _ = fs::write(&img_file, &png);
+                    shot_writer.write(img_file, png.clone());
                     images_sent += 1;
                     Some(png)
                 }
@@ -442,7 +502,8 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
                 }
             }
             if idx + 1 < steps.len() {
-                thread::sleep(Duration::from_secs_f64(cfg.batch_step_delay_s.max(0.05)));
+                let batch_ms = (cfg.batch_step_delay_s.max(0.02) * 1000.0).round() as u64;
+                win32::wait_window_idle(active_win.hwnd, batch_ms);
             }
         }
 
@@ -454,7 +515,8 @@ pub fn exec_run_task(cfg: &CuaConfig, opts: RunOpts) -> (i32, Value) {
         }
 
         last_action_ts = Instant::now();
-        thread::sleep(Duration::from_secs_f64(cfg.step_delay_s.max(0.1)));
+        let settle_ms = (cfg.step_delay_s.max(0.04) * 1000.0).round() as u64;
+        win32::wait_window_idle(active_win.hwnd, settle_ms);
         history.push(json!({"turn": turn, "thought": thought, "results": exec_results}));
         append_trace(
             &trace_path,
@@ -494,7 +556,10 @@ fn execute_native_step(
         "click" | "perform_action" | "double_click" => {
             let right = args.get("button").and_then(|v| v.as_str()) == Some("right");
             let is_double = tool.eq_ignore_ascii_case("double_click")
-                || args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
+                || args
+                    .get("double")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             if let Some(eid) = args.get("element_id").and_then(|v| v.as_str()) {
                 if let Some(&(px, py)) = element_screen_pts.get(eid) {
                     win32::click_screen_pt(hwnd, px, py, right)?;
@@ -691,7 +756,11 @@ fn main() {
         "health" => {
             let (ok, val) = exec_health_json(&cfg, model_override.as_deref());
             println!("{}", serde_json::to_string_pretty(&val).unwrap());
-            if ok { 0 } else { 1 }
+            if ok {
+                0
+            } else {
+                1
+            }
         }
         "apps" => {
             let val = exec_apps_json();
@@ -877,11 +946,26 @@ mod tests {
     #[test]
     fn test_safety_gate_and_hotkey_canonicalization() {
         let cfg = load_config(Some(&project_root().join("config.example.json"))).unwrap();
-        assert!(check_step_safety("press_key", &json!({"key": "r", "modifiers": ["win"]}), &cfg).is_some());
+        assert!(check_step_safety(
+            "press_key",
+            &json!({"key": "r", "modifiers": ["win"]}),
+            &cfg
+        )
+        .is_some());
         assert!(check_step_safety("press_key", &json!({"key": "r+win"}), &cfg).is_some());
-        assert!(check_step_safety("press_key", &json!({"key": "F4", "modifiers": ["Alt"]}), &cfg).is_some());
+        assert!(check_step_safety(
+            "press_key",
+            &json!({"key": "F4", "modifiers": ["Alt"]}),
+            &cfg
+        )
+        .is_some());
         assert!(check_step_safety("open_app", &json!({"app": "1Password"}), &cfg).is_some());
-        assert!(check_step_safety("press_key", &json!({"key": "l", "modifiers": ["ctrl"]}), &cfg).is_none());
+        assert!(check_step_safety(
+            "press_key",
+            &json!({"key": "l", "modifiers": ["ctrl"]}),
+            &cfg
+        )
+        .is_none());
         assert_eq!(
             config::normalize_hotkey(&["Alt".into(), "Control".into()], "Delete"),
             "alt+ctrl+del"
@@ -890,7 +974,9 @@ mod tests {
 
     #[test]
     fn test_png_and_base64() {
-        let bgra = vec![255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        let bgra = vec![
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
         let png = png_enc::encode_bgra_to_png(&bgra, 2, 2).unwrap();
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png_enc::encode_bgra_to_png(&bgra, 0, 2).is_err());
@@ -906,12 +992,15 @@ mod tests {
         assert!(llm::parse_host_port_prefix("http://[::1]:8080/v1", false).is_ok());
         assert!(llm::parse_host_port_prefix("http://10.0.0.5:8080/v1", false).is_err());
         assert!(llm::parse_host_port_prefix("http://10.0.0.5:8080/v1", true).is_ok());
-        assert!(llm::parse_host_port_prefix("http://127.0.0.1:8080/v1\r\nX-Bad: 1", false).is_err());
+        assert!(
+            llm::parse_host_port_prefix("http://127.0.0.1:8080/v1\r\nX-Bad: 1", false).is_err()
+        );
     }
 
     #[test]
     fn test_extract_json_with_think_and_chunked() {
-        let raw = "<think>planning {nested}</think>\nSure: {\"status\":\"done\",\"steps\":[]} trailing";
+        let raw =
+            "<think>planning {nested}</think>\nSure: {\"status\":\"done\",\"steps\":[]} trailing";
         let v = llm::extract_json_object(raw).unwrap();
         assert_eq!(v["status"], "done");
 
@@ -934,12 +1023,17 @@ mod tests {
     fn test_mcp_protocol_compliance() {
         let cfg = load_config(Some(&project_root().join("config.example.json"))).unwrap();
         // Notification must produce no response
-        assert!(mcp::handle_rpc_line(&cfg, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        assert!(mcp::handle_rpc_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )
+        .is_none());
         // Parse error
         let pe = mcp::handle_rpc_line(&cfg, "{bad json").unwrap();
         assert_eq!(pe["error"]["code"], -32700);
         // Ping
-        let ping = mcp::handle_rpc_line(&cfg, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
+        let ping =
+            mcp::handle_rpc_line(&cfg, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
         assert_eq!(ping["id"], 1);
         assert!(ping["result"].is_object());
         // Initialize version negotiation
@@ -949,7 +1043,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
-        assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            init["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
         // Invalid params on empty goal
         let bad_goal = mcp::handle_rpc_line(
             &cfg,

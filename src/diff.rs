@@ -9,10 +9,32 @@ pub struct PruneStats {
 }
 
 const KEEP_ROLES: &[&str] = &[
-    "button", "link", "hyperlink", "edit", "textbox", "combobox", "checkbox",
-    "radiobutton", "menuitem", "tabitem", "listitem", "treeitem", "document",
-    "window", "dialog", "toolbar", "menubar", "slider", "spinner", "heading",
-    "text", "static", "image", "table", "cell", "row",
+    "button",
+    "link",
+    "hyperlink",
+    "edit",
+    "textbox",
+    "combobox",
+    "checkbox",
+    "radiobutton",
+    "menuitem",
+    "tabitem",
+    "listitem",
+    "treeitem",
+    "document",
+    "window",
+    "dialog",
+    "toolbar",
+    "menubar",
+    "slider",
+    "spinner",
+    "heading",
+    "text",
+    "static",
+    "image",
+    "table",
+    "cell",
+    "row",
 ];
 
 fn contains_keep_role(low: &str) -> bool {
@@ -44,7 +66,14 @@ pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
         let low = trimmed.to_lowercase();
         if matches!(
             low.as_str(),
-            "group" | "pane" | "custom" | "generic" | "region" | "separator" | "scrollbar" | "thumb"
+            "group"
+                | "pane"
+                | "custom"
+                | "generic"
+                | "region"
+                | "separator"
+                | "scrollbar"
+                | "thumb"
         ) {
             continue;
         }
@@ -96,8 +125,16 @@ pub fn compute_uia_diff(prev: &str, curr: &str, unchanged_threshold: f64) -> (St
     if prev.is_empty() {
         return (curr.to_string(), 1.0, false);
     }
-    let prev_lines: Vec<&str> = prev.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-    let curr_lines: Vec<&str> = curr.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let prev_lines: Vec<&str> = prev
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let curr_lines: Vec<&str> = curr
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
     if curr_lines.is_empty() {
         return (String::new(), 1.0, false);
     }
@@ -125,7 +162,9 @@ pub fn compute_uia_diff(prev: &str, curr: &str, unchanged_threshold: f64) -> (St
         return (curr.to_string(), changed_ratio, false);
     }
 
-    let mut diff_lines = vec![format!("[UIA DIFF vs prev turn | similarity={similarity:.2}]")];
+    let mut diff_lines = vec![format!(
+        "[UIA DIFF vs prev turn | similarity={similarity:.2}]"
+    )];
 
     let mut curr_rem = curr_freq.clone();
     let mut rem_shown = 0usize;

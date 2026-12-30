@@ -95,20 +95,35 @@ fn test_hotkey_normalization_aliases() {
 #[test]
 fn test_safety_blocks_win_r_both_forms() {
     let cfg = sample_cfg();
-    assert!(check_step_safety("press_key", &json!({"key": "r", "modifiers": ["win"]}), &cfg).is_some());
+    assert!(check_step_safety(
+        "press_key",
+        &json!({"key": "r", "modifiers": ["win"]}),
+        &cfg
+    )
+    .is_some());
     assert!(check_step_safety("press_key", &json!({"key": "win+r"}), &cfg).is_some());
 }
 
 #[test]
 fn test_safety_blocks_alt_f4_case_insensitive() {
     let cfg = sample_cfg();
-    assert!(check_step_safety("press_key", &json!({"key": "F4", "modifiers": ["ALT"]}), &cfg).is_some());
+    assert!(check_step_safety(
+        "press_key",
+        &json!({"key": "F4", "modifiers": ["ALT"]}),
+        &cfg
+    )
+    .is_some());
 }
 
 #[test]
 fn test_safety_allows_benign_ctrl_l() {
     let cfg = sample_cfg();
-    assert!(check_step_safety("press_key", &json!({"key": "l", "modifiers": ["ctrl"]}), &cfg).is_none());
+    assert!(check_step_safety(
+        "press_key",
+        &json!({"key": "l", "modifiers": ["ctrl"]}),
+        &cfg
+    )
+    .is_none());
 }
 
 #[test]
@@ -129,7 +144,12 @@ fn test_safety_blocks_open_app_step() {
 #[test]
 fn test_safety_blocks_ctrl_alt_del() {
     let cfg = sample_cfg();
-    assert!(check_step_safety("press_key", &json!({"key": "Delete", "modifiers": ["Control", "Alt"]}), &cfg).is_some());
+    assert!(check_step_safety(
+        "press_key",
+        &json!({"key": "Delete", "modifiers": ["Control", "Alt"]}),
+        &cfg
+    )
+    .is_some());
     assert!(check_step_safety("type_text", &json!({"text": "hello github"}), &cfg).is_none());
 }
 
@@ -235,14 +255,19 @@ fn test_diff_large_change_falls_back_to_full_tree() {
 
 #[test]
 fn test_diff_multiset_duplicate_line_count() {
-    let mut lines: Vec<String> = (1..=15).map(|i| format!("  [e{i}] Text \"T{i}\"")).collect();
+    let mut lines: Vec<String> = (1..=15)
+        .map(|i| format!("  [e{i}] Text \"T{i}\""))
+        .collect();
     lines.push("  [e16] Button \"Dup\"".to_string());
     let prev = lines.join("\n");
     lines.push("  [e16] Button \"Dup\"".to_string());
     let curr = lines.join("\n");
     let (diff_txt, _ratio, used) = compute_uia_diff(&prev, &curr, 0.5);
     assert!(used);
-    assert!(diff_txt.contains("+   [e16] Button \"Dup\"") || diff_txt.contains("+ [e16] Button \"Dup\""));
+    assert!(
+        diff_txt.contains("+   [e16] Button \"Dup\"")
+            || diff_txt.contains("+ [e16] Button \"Dup\"")
+    );
 }
 
 #[test]
@@ -482,11 +507,13 @@ fn test_bench_rejects_zero_runs() {
 
 #[test]
 fn test_bench_raw_tree_mode() {
-    let mut backend = MockBackend::default();
-    backend.snapshot = UiaSnapshot {
-        tree_text: "Window \"Test\"\n  Group\n  [e1] Button \"Save\" (50.0,50.0)".to_string(),
-        node_count: 3,
-        ..Default::default()
+    let backend = MockBackend {
+        snapshot: UiaSnapshot {
+            tree_text: "Window \"Test\"\n  Group\n  [e1] Button \"Save\" (50.0,50.0)".to_string(),
+            node_count: 3,
+            ..Default::default()
+        },
+        ..MockBackend::default()
     };
     let cfg = default_cfg();
     let opts = BenchOpts {
@@ -525,4 +552,57 @@ fn test_bench_unknown_app_returns_err() {
         ..BenchOpts::default()
     };
     assert!(run_bench_with_backend(&backend, &cfg, &opts).is_err());
+}
+
+#[test]
+fn test_png_fused_downscale_preserves_aspect_and_signature() {
+    let bgra = vec![0x40u8; 40 * 20 * 4];
+    let (png, out_w, out_h) = cua_w::png_enc::encode_bgra_scaled_to_png(&bgra, 40, 20, 10).unwrap();
+    assert_eq!((out_w, out_h), (10, 5));
+    assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    // Verify IHDR width/height bytes (offset 16..24)
+    assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 10);
+    assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 5);
+}
+
+#[test]
+fn test_png_scaled_unscaled_matches_direct_encode() {
+    let bgra = vec![
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+    let direct = cua_w::png_enc::encode_bgra_to_png(&bgra, 2, 2).unwrap();
+    let (scaled, w, h) = cua_w::png_enc::encode_bgra_scaled_to_png(&bgra, 2, 2, 1280).unwrap();
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(direct, scaled);
+}
+
+#[test]
+fn test_png_scaled_rejects_short_buffer() {
+    let bgra = vec![0u8; 12];
+    assert!(cua_w::png_enc::encode_bgra_scaled_to_png(&bgra, 4, 4, 2).is_err());
+}
+
+#[test]
+fn test_base64_encode_with_prefix_data_uri() {
+    let s = cua_w::png_enc::base64_encode_with_prefix("data:image/png;base64,", b"cua-w");
+    assert_eq!(s, "data:image/png;base64,Y3VhLXc=");
+    assert_eq!(cua_w::png_enc::base64_encode_with_prefix("p:", b""), "p:");
+    assert_eq!(
+        cua_w::png_enc::base64_encode_with_prefix("p:", b"a"),
+        "p:YQ=="
+    );
+}
+
+#[test]
+fn test_bench_reports_parallel_observe_flag() {
+    let backend = MockBackend::default();
+    let cfg = default_cfg();
+    let opts = BenchOpts {
+        app: "Edge".to_string(),
+        runs: 2,
+        warmup: 1,
+        ..BenchOpts::default()
+    };
+    let out = run_bench_with_backend(&backend, &cfg, &opts).unwrap();
+    assert_eq!(out["parallel_observe"], true);
 }
