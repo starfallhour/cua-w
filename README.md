@@ -46,6 +46,9 @@ cua-w apps
 # Capture pruned UIA tree + screenshot (<0.9 s)
 cua-w state --app "Microsoft Edge"
 
+# Benchmark observation latency (min / p50 / p95 / max / mean)
+cua-w bench --app "Microsoft Edge" --runs 10 --warmup 2
+
 # Check engine + vision endpoint health
 cua-w health
 

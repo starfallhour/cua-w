@@ -1,15 +1,15 @@
-mod config;
-mod diff;
-mod llm;
 mod mcp;
-mod png_enc;
-mod win32;
 
-use crate::config::{
-    check_app_safety, check_step_safety, load_config, project_root, redact_text, CuaConfig,
+use cua_w::backend::Win32Backend;
+use cua_w::bench::{run_bench_with_backend, BenchOpts};
+use cua_w::config::{
+    self, check_app_safety, check_step_safety, load_config, project_root, redact_text, CuaConfig,
 };
-use crate::diff::{compute_uia_diff, prune_uia_tree};
-use crate::llm::{call_llm_vision, check_llm_models};
+use cua_w::diff::{self, compute_uia_diff, prune_uia_tree};
+use cua_w::llm::{call_llm_vision, check_llm_models};
+use cua_w::png_enc;
+use cua_w::win32;
+use cua_w::{truncate_utf8, validate_norm_coords};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -35,27 +35,7 @@ fn unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
-fn truncate_utf8(s: &mut String, max_bytes: usize) {
-    if s.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-    }
-}
-
-fn validate_norm_coords(x: f64, y: f64) -> Result<(f64, f64), String> {
-    if !x.is_finite() || !y.is_finite() {
-        return Err(format!("Invalid non-finite coordinates ({x}, {y})"));
-    }
-    if !(0.0..=100.0).contains(&x) || !(0.0..=100.0).contains(&y) {
-        return Err(format!(
-            "Coordinates ({x}, {y}) out of normalized [0, 100] range"
-        ));
-    }
-    Ok((x, y))
-}
+// truncate_utf8 and validate_norm_coords are provided by cua_w.
 
 pub fn exec_health_json(cfg: &CuaConfig, model_override: Option<&str>) -> (bool, Value) {
     let t0 = Instant::now();
@@ -808,9 +788,56 @@ fn main() {
                 code
             }
         }
+        "bench" => {
+            let mut opts = BenchOpts {
+                app: cfg.default_app.clone(),
+                ..BenchOpts::default()
+            };
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--app" if i + 1 < sub_args.len() => {
+                        opts.app = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--runs" if i + 1 < sub_args.len() => {
+                        if let Ok(n) = sub_args[i + 1].parse() {
+                            opts.runs = n;
+                        }
+                        i += 2;
+                    }
+                    "--warmup" if i + 1 < sub_args.len() => {
+                        if let Ok(n) = sub_args[i + 1].parse() {
+                            opts.warmup = n;
+                        }
+                        i += 2;
+                    }
+                    "--max-chars" if i + 1 < sub_args.len() => {
+                        opts.max_chars = sub_args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--raw-tree" => {
+                        opts.raw_tree = true;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let backend = Win32Backend;
+            match run_bench_with_backend(&backend, &cfg, &opts) {
+                Ok(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
         "mcp" => mcp::serve_stdio(&cfg),
         _ => {
-            eprintln!("Usage: cua-w [--config PATH] [--model ID] <health|apps|state|run|mcp> [args...]");
+            eprintln!("Usage: cua-w [--config PATH] [--model ID] <health|apps|state|bench|run|mcp> [args...]");
             1
         }
     };
@@ -820,6 +847,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_w::llm;
 
     #[test]
     fn test_prune_and_diff() {

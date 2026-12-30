@@ -1,0 +1,528 @@
+use cua_w::backend::{DesktopBackend, MockBackend, Rect, UiaSnapshot, WindowInfo};
+use cua_w::bench::{percentile_sorted, run_bench_with_backend, BenchOpts, LatencyStats};
+use cua_w::config::{
+    check_app_safety, check_step_safety, load_config, normalize_hotkey, redact_text, CuaConfig,
+};
+use cua_w::diff::{compute_uia_diff, prune_uia_tree};
+use cua_w::llm::{decode_chunked, extract_json_object, parse_host_port_prefix};
+use cua_w::png_enc::{base64_encode, encode_bgra_to_png};
+use cua_w::{truncate_utf8, validate_norm_coords};
+use serde_json::json;
+use std::path::Path;
+
+fn sample_cfg() -> CuaConfig {
+    load_config(Some(Path::new("config.example.json"))).expect("load config.example.json")
+}
+
+fn default_cfg() -> CuaConfig {
+    serde_json::from_str::<CuaConfig>("{}").expect("default CuaConfig")
+}
+
+// ---------- lib helpers (6) ----------
+
+#[test]
+fn test_truncate_utf8_ascii_within_limit() {
+    let mut s = "hello".to_string();
+    truncate_utf8(&mut s, 10);
+    assert_eq!(s, "hello");
+}
+
+#[test]
+fn test_truncate_utf8_multibyte_boundary() {
+    let mut s = "你好世界".to_string();
+    truncate_utf8(&mut s, 5);
+    assert_eq!(s, "你");
+}
+
+#[test]
+fn test_truncate_utf8_zero_limit() {
+    let mut s = "abc".to_string();
+    truncate_utf8(&mut s, 0);
+    assert!(s.is_empty());
+}
+
+#[test]
+fn test_validate_norm_coords_valid_bounds() {
+    assert_eq!(validate_norm_coords(0.0, 100.0).unwrap(), (0.0, 100.0));
+    assert_eq!(validate_norm_coords(50.5, 25.25).unwrap(), (50.5, 25.25));
+}
+
+#[test]
+fn test_validate_norm_coords_rejects_nan_and_inf() {
+    assert!(validate_norm_coords(f64::NAN, 50.0).is_err());
+    assert!(validate_norm_coords(50.0, f64::INFINITY).is_err());
+    assert!(validate_norm_coords(f64::NEG_INFINITY, 10.0).is_err());
+}
+
+#[test]
+fn test_validate_norm_coords_rejects_out_of_range() {
+    assert!(validate_norm_coords(-0.1, 50.0).is_err());
+    assert!(validate_norm_coords(100.1, 50.0).is_err());
+    assert!(validate_norm_coords(50.0, -1.0).is_err());
+}
+
+// ---------- config & safety (14) ----------
+
+#[test]
+fn test_default_config_has_non_empty_safety_guardrails() {
+    let cfg = default_cfg();
+    assert!(!cfg.safety_stop_keywords.is_empty());
+    assert!(!cfg.blocked_hotkeys.is_empty());
+    assert!(!cfg.blocked_apps.is_empty());
+    assert!(!cfg.allow_insecure_http);
+}
+
+#[test]
+fn test_hotkey_normalization_sorts_and_dedups_modifiers() {
+    assert_eq!(
+        normalize_hotkey(&["Control".into(), "Alt".into(), "ctrl".into()], "Delete"),
+        "alt+ctrl+del"
+    );
+}
+
+#[test]
+fn test_hotkey_normalization_splits_inline_plus() {
+    assert_eq!(normalize_hotkey(&[], "Win+R"), "win+r");
+    assert_eq!(normalize_hotkey(&["win".into()], "r"), "win+r");
+}
+
+#[test]
+fn test_hotkey_normalization_aliases() {
+    assert_eq!(normalize_hotkey(&["Super".into()], "Return"), "win+enter");
+    assert_eq!(normalize_hotkey(&["Shift".into()], "Escape"), "shift+esc");
+}
+
+#[test]
+fn test_safety_blocks_win_r_both_forms() {
+    let cfg = sample_cfg();
+    assert!(check_step_safety("press_key", &json!({"key": "r", "modifiers": ["win"]}), &cfg).is_some());
+    assert!(check_step_safety("press_key", &json!({"key": "win+r"}), &cfg).is_some());
+}
+
+#[test]
+fn test_safety_blocks_alt_f4_case_insensitive() {
+    let cfg = sample_cfg();
+    assert!(check_step_safety("press_key", &json!({"key": "F4", "modifiers": ["ALT"]}), &cfg).is_some());
+}
+
+#[test]
+fn test_safety_allows_benign_ctrl_l() {
+    let cfg = sample_cfg();
+    assert!(check_step_safety("press_key", &json!({"key": "l", "modifiers": ["ctrl"]}), &cfg).is_none());
+}
+
+#[test]
+fn test_safety_blocks_sensitive_apps() {
+    let cfg = sample_cfg();
+    assert!(check_app_safety("1Password", &cfg).is_some());
+    assert!(check_app_safety("KeePassXC", &cfg).is_some());
+    assert!(check_app_safety("Microsoft Edge", &cfg).is_none());
+}
+
+#[test]
+fn test_safety_blocks_open_app_step() {
+    let cfg = sample_cfg();
+    assert!(check_step_safety("open_app", &json!({"app": "1Password"}), &cfg).is_some());
+    assert!(check_step_safety("open_app", &json!({"app": "Notepad"}), &cfg).is_none());
+}
+
+#[test]
+fn test_safety_blocks_ctrl_alt_del() {
+    let cfg = sample_cfg();
+    assert!(check_step_safety("press_key", &json!({"key": "Delete", "modifiers": ["Control", "Alt"]}), &cfg).is_some());
+    assert!(check_step_safety("type_text", &json!({"text": "hello github"}), &cfg).is_none());
+}
+
+#[test]
+fn test_redact_text_redacts_secrets_and_preserves_normal() {
+    let raw = "normal line\nAuthorization: Bearer xyz\nsk-12345678\npassword=foo\nok";
+    let out = redact_text(raw);
+    assert!(out.contains("normal line"));
+    assert!(out.contains("\nok"));
+    assert!(!out.contains("Bearer xyz"));
+    assert!(!out.contains("sk-12345678"));
+    assert!(!out.contains("password=foo"));
+}
+
+#[test]
+fn test_redact_text_handles_empty_string() {
+    assert_eq!(redact_text(""), "");
+}
+
+#[test]
+fn test_effective_shots_dir_non_empty() {
+    let cfg = default_cfg();
+    assert!(!cfg.effective_shots_dir().as_os_str().is_empty());
+}
+
+#[test]
+fn test_load_missing_config_returns_err() {
+    assert!(load_config(Some(Path::new("definitely_nonexistent_config_12345.json"))).is_err());
+}
+
+// ---------- diff & prune (10) ----------
+
+#[test]
+fn test_prune_drops_noise_containers() {
+    let raw = "Window \"Edge\"\n  Group\n  Pane\n  Custom\n  [e1] Button \"OK\" (50.0,50.0)";
+    let (pruned, stats) = prune_uia_tree(raw, 4000);
+    assert!(pruned.contains("[e1] Button \"OK\""));
+    assert!(!pruned.contains("Group"));
+    assert!(!pruned.contains("Pane"));
+    assert!(stats.pruned_chars < stats.raw_chars);
+}
+
+#[test]
+fn test_prune_deduplicates_adjacent_lines() {
+    let raw = "  [e1] Button \"Go\" (10.0,10.0)\n  [e1] Button \"Go\" (10.0,10.0)\n  [e2] Link \"Next\" (20.0,20.0)";
+    let (pruned, _) = prune_uia_tree(raw, 4000);
+    assert_eq!(pruned.matches("[e1] Button \"Go\"").count(), 1);
+}
+
+#[test]
+fn test_prune_respects_max_chars_and_utf8() {
+    let raw = "  [e1] Button \"你好世界测试按钮一二三四五六七八九十\" (10.0,10.0)\n  [e2] Button \"第二个按钮内容很长很长很长\" (20.0,20.0)";
+    let (pruned, _) = prune_uia_tree(raw, 25);
+    assert!(pruned.contains("truncated"));
+    assert!(pruned.len() < raw.len());
+}
+
+#[test]
+fn test_prune_word_boundary_role_matching() {
+    // "Edit" should not accidentally match "Credit" as a role token when unnamed/unanchored
+    let raw = "  CreditCard\n  [e1] Edit \"Search\" (50.0,10.0)";
+    let (pruned, _) = prune_uia_tree(raw, 4000);
+    assert!(pruned.contains("[e1] Edit \"Search\""));
+    assert!(!pruned.contains("CreditCard"));
+}
+
+#[test]
+fn test_diff_identical_trees_zero_ratio() {
+    let tree = (1..=12)
+        .map(|i| format!("  [e{i}] Button \"B{i}\" (10.0,{}.0)", i * 5))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (diff_txt, ratio, used) = compute_uia_diff(&tree, &tree, 0.5);
+    assert!(used);
+    assert_eq!(ratio, 0.0);
+    assert!(diff_txt.contains("unchanged") || !diff_txt.contains("+ "));
+}
+
+#[test]
+fn test_diff_small_change_uses_incremental_mode() {
+    let mut lines = Vec::new();
+    for i in 1..=20 {
+        lines.push(format!("  [e{i}] Link \"Row {i}\" (10.0,{}.0)", i * 4));
+    }
+    let prev = lines.join("\n");
+    let curr = prev.replace("Row 7", "Row 7 Updated");
+    let (diff_txt, ratio, used) = compute_uia_diff(&prev, &curr, 0.5);
+    assert!(used);
+    assert!(ratio < 0.2);
+    assert!(diff_txt.contains("+ "));
+    assert!(diff_txt.contains("Row 7 Updated"));
+}
+
+#[test]
+fn test_diff_large_change_falls_back_to_full_tree() {
+    let prev = "  [e1] Button \"A\"\n  [e2] Button \"B\"";
+    let curr = "  [e1] Button \"X\"\n  [e2] Button \"Y\"\n  [e3] Button \"Z\"";
+    let (out, ratio, used) = compute_uia_diff(prev, curr, 0.3);
+    assert!(!used);
+    assert!(ratio > 0.3);
+    assert_eq!(out, curr);
+}
+
+#[test]
+fn test_diff_multiset_duplicate_line_count() {
+    let mut lines: Vec<String> = (1..=15).map(|i| format!("  [e{i}] Text \"T{i}\"")).collect();
+    lines.push("  [e16] Button \"Dup\"".to_string());
+    let prev = lines.join("\n");
+    lines.push("  [e16] Button \"Dup\"".to_string());
+    let curr = lines.join("\n");
+    let (diff_txt, _ratio, used) = compute_uia_diff(&prev, &curr, 0.5);
+    assert!(used);
+    assert!(diff_txt.contains("+   [e16] Button \"Dup\"") || diff_txt.contains("+ [e16] Button \"Dup\""));
+}
+
+#[test]
+fn test_diff_empty_prev_returns_full() {
+    let curr = "  [e1] Button \"Hello\"";
+    let (out, _, used) = compute_uia_diff("", curr, 0.5);
+    assert!(!used);
+    assert_eq!(out, curr);
+}
+
+#[test]
+fn test_prune_empty_input() {
+    let (out, stats) = prune_uia_tree("", 1000);
+    assert!(out.is_empty());
+    assert_eq!(stats.raw_chars, 0);
+}
+
+// ---------- png_enc & base64 (8) ----------
+
+#[test]
+fn test_png_valid_2x2_signature_and_ihdr() {
+    let bgra = vec![255u8; 2 * 2 * 4];
+    let png = encode_bgra_to_png(&bgra, 2, 2).unwrap();
+    assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+    assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+}
+
+#[test]
+fn test_png_ends_with_iend_chunk() {
+    let bgra = vec![0u8; 4];
+    let png = encode_bgra_to_png(&bgra, 1, 1).unwrap();
+    let iend = b"IEND";
+    assert!(png.windows(4).any(|w| w == iend));
+}
+
+#[test]
+fn test_png_rejects_zero_dimensions() {
+    assert!(encode_bgra_to_png(&[], 0, 10).is_err());
+    assert!(encode_bgra_to_png(&[], 10, 0).is_err());
+}
+
+#[test]
+fn test_png_rejects_short_buffer() {
+    assert!(encode_bgra_to_png(&[0u8; 8], 2, 2).is_err());
+}
+
+#[test]
+fn test_png_rejects_dimension_overflow() {
+    assert!(encode_bgra_to_png(&[0u8; 16], u32::MAX, u32::MAX).is_err());
+}
+
+#[test]
+fn test_base64_empty() {
+    assert_eq!(base64_encode(b""), "");
+}
+
+#[test]
+fn test_base64_padding_cases() {
+    assert_eq!(base64_encode(b"f"), "Zg==");
+    assert_eq!(base64_encode(b"fo"), "Zm8=");
+    assert_eq!(base64_encode(b"foo"), "Zm9v");
+    assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+}
+
+#[test]
+fn test_base64_binary_bytes() {
+    assert_eq!(base64_encode(&[0x00, 0xff, 0x80]), "AP+A");
+}
+
+// ---------- llm URL, HTTP chunked & JSON extraction (12) ----------
+
+#[test]
+fn test_parse_url_allows_localhost_variants() {
+    let (h1, p1, pre1) = parse_host_port_prefix("http://127.0.0.1:8080/v1", false).unwrap();
+    assert_eq!((h1.as_str(), p1, pre1.as_str()), ("127.0.0.1", 8080, "/v1"));
+
+    let (h2, p2, _) = parse_host_port_prefix("http://localhost:11434/v1", false).unwrap();
+    assert_eq!((h2.as_str(), p2), ("localhost", 11434));
+
+    let (h3, p3, _) = parse_host_port_prefix("http://[::1]:8000/v1", false).unwrap();
+    assert_eq!((h3.as_str(), p3), ("[::1]", 8000));
+}
+
+#[test]
+fn test_parse_url_rejects_remote_http_by_default() {
+    assert!(parse_host_port_prefix("http://192.168.1.50:8080/v1", false).is_err());
+    assert!(parse_host_port_prefix("http://example.com:8080/v1", false).is_err());
+}
+
+#[test]
+fn test_parse_url_allows_remote_http_when_opted_in() {
+    let (h, p, pre) = parse_host_port_prefix("http://192.168.1.50:8080/v1", true).unwrap();
+    assert_eq!((h.as_str(), p, pre.as_str()), ("192.168.1.50", 8080, "/v1"));
+}
+
+#[test]
+fn test_parse_url_rejects_crlf_injection() {
+    assert!(parse_host_port_prefix("http://127.0.0.1:8080/v1\r\nEvil: 1", false).is_err());
+    assert!(parse_host_port_prefix("http://127.0.0.1:8080/v1\nEvil: 1", false).is_err());
+}
+
+#[test]
+fn test_parse_url_default_port_80() {
+    let (h, p, _) = parse_host_port_prefix("http://localhost/v1", false).unwrap();
+    assert_eq!((h.as_str(), p), ("localhost", 80));
+}
+
+#[test]
+fn test_decode_chunked_basic_and_extensions() {
+    let body = b"4;ext=1\r\nRust\r\n3\r\nCUA\r\n0\r\n\r\n";
+    assert_eq!(decode_chunked(body).unwrap(), b"RustCUA");
+}
+
+#[test]
+fn test_decode_chunked_rejects_malformed_hex() {
+    assert!(decode_chunked(b"nothex\r\nabc\r\n").is_err());
+}
+
+#[test]
+fn test_decode_chunked_rejects_truncated_body() {
+    assert!(decode_chunked(b"a\r\nshort\r\n").is_err());
+}
+
+#[test]
+fn test_extract_json_plain_object() {
+    let v = extract_json_object(r#"{"status":"continue","steps":[]}"#).unwrap();
+    assert_eq!(v["status"], "continue");
+}
+
+#[test]
+fn test_extract_json_strips_think_block_with_braces() {
+    let raw = "<think>let x = {\"fake\": true};</think>\n{\"status\":\"done\",\"reason\":\"ok\"}";
+    let v = extract_json_object(raw).unwrap();
+    assert_eq!(v["status"], "done");
+    assert_eq!(v["reason"], "ok");
+}
+
+#[test]
+fn test_extract_json_handles_braces_inside_quoted_strings() {
+    let raw = r#"Here: {"status":"done","text":"brace } inside \"quoted\" string { ok"}"#;
+    let v = extract_json_object(raw).unwrap();
+    assert_eq!(v["status"], "done");
+    assert!(v["text"].as_str().unwrap().contains("brace }"));
+}
+
+#[test]
+fn test_extract_json_rejects_missing_object() {
+    assert!(extract_json_object("no json object here").is_err());
+}
+
+// ---------- backend & bench (10) ----------
+
+#[test]
+fn test_mock_backend_lists_and_resolves_window() {
+    let b = MockBackend::default();
+    assert_eq!(b.list_windows().len(), 1);
+    let w = b.resolve_target_window("Edge", None).unwrap();
+    assert_eq!(w.hwnd, 1001);
+    let w2 = b.resolve_target_window("ignored", Some(4242)).unwrap();
+    assert_eq!(w2.process, "msedge.exe");
+}
+
+#[test]
+fn test_mock_backend_missing_window_returns_err() {
+    let b = MockBackend::default();
+    assert!(b.resolve_target_window("Photoshop", None).is_err());
+    assert!(b.capture_window_png(9999).is_err());
+    assert!(b.walk_uia_tree(9999, Rect::default(), 100).is_err());
+}
+
+#[test]
+fn test_percentile_sorted_edge_cases() {
+    assert_eq!(percentile_sorted(&[], 50.0), 0.0);
+    assert_eq!(percentile_sorted(&[42.0], 95.0), 42.0);
+    assert_eq!(percentile_sorted(&[10.0, 20.0, 30.0, 40.0], 50.0), 25.0);
+    assert_eq!(percentile_sorted(&[10.0, 20.0, 30.0, 40.0], 0.0), 10.0);
+    assert_eq!(percentile_sorted(&[10.0, 20.0, 30.0, 40.0], 100.0), 40.0);
+}
+
+#[test]
+fn test_latency_stats_from_samples_accuracy() {
+    let stats = LatencyStats::from_samples(&[50.0, 10.0, 30.0, 20.0, 40.0]);
+    assert_eq!(stats.count, 5);
+    assert_eq!(stats.min_ms, 10.0);
+    assert_eq!(stats.p50_ms, 30.0);
+    assert_eq!(stats.p95_ms, 48.0);
+    assert_eq!(stats.max_ms, 50.0);
+    assert_eq!(stats.mean_ms, 30.0);
+}
+
+#[test]
+fn test_latency_stats_ignores_non_finite() {
+    let stats = LatencyStats::from_samples(&[f64::NAN, 12.0, f64::INFINITY, 18.0]);
+    assert_eq!(stats.count, 2);
+    assert_eq!(stats.mean_ms, 15.0);
+}
+
+#[test]
+fn test_latency_stats_empty_samples() {
+    let stats = LatencyStats::from_samples(&[]);
+    assert_eq!(stats.count, 0);
+    assert_eq!(stats.p50_ms, 0.0);
+}
+
+#[test]
+fn test_bench_runs_with_mock_backend() {
+    let backend = MockBackend::default();
+    let cfg = default_cfg();
+    let opts = BenchOpts {
+        app: "Edge".to_string(),
+        runs: 5,
+        warmup: 1,
+        max_chars: Some(2000),
+        raw_tree: false,
+    };
+    let out = run_bench_with_backend(&backend, &cfg, &opts).unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["runs"], 5);
+    assert_eq!(out["warmup"], 1);
+    assert_eq!(out["last_uia_nodes"], 3);
+    assert_eq!(out["stats"]["total_observe_ms"]["count"], 5);
+    assert_eq!(out["stats"]["capture_png_ms"]["count"], 5);
+}
+
+#[test]
+fn test_bench_rejects_zero_runs() {
+    let backend = MockBackend::default();
+    let cfg = default_cfg();
+    let opts = BenchOpts {
+        runs: 0,
+        ..BenchOpts::default()
+    };
+    assert!(run_bench_with_backend(&backend, &cfg, &opts).is_err());
+}
+
+#[test]
+fn test_bench_raw_tree_mode() {
+    let mut backend = MockBackend::default();
+    backend.snapshot = UiaSnapshot {
+        tree_text: "Window \"Test\"\n  Group\n  [e1] Button \"Save\" (50.0,50.0)".to_string(),
+        node_count: 3,
+        ..Default::default()
+    };
+    let cfg = default_cfg();
+    let opts = BenchOpts {
+        app: "Edge".to_string(),
+        runs: 2,
+        warmup: 0,
+        max_chars: Some(1000),
+        raw_tree: true,
+    };
+    let out = run_bench_with_backend(&backend, &cfg, &opts).unwrap();
+    assert_eq!(out["last_pruned_chars"], backend.snapshot.tree_text.len());
+}
+
+#[test]
+fn test_bench_unknown_app_returns_err() {
+    let backend = MockBackend {
+        windows: vec![WindowInfo {
+            hwnd: 1,
+            pid: 2,
+            process: "notepad.exe".to_string(),
+            title: "Untitled - Notepad".to_string(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+        }],
+        ..MockBackend::default()
+    };
+    let cfg = default_cfg();
+    let opts = BenchOpts {
+        app: "NonExistentApp".to_string(),
+        runs: 2,
+        warmup: 0,
+        ..BenchOpts::default()
+    };
+    assert!(run_bench_with_backend(&backend, &cfg, &opts).is_err());
+}

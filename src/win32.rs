@@ -1,7 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
 use crate::png_enc::encode_bgra_to_png;
-use serde::Serialize;
+pub use crate::backend::{Rect as RECT, UiaSnapshot, WindowInfo};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -22,14 +22,7 @@ type LONG = i32;
 type HRESULT = i32;
 type BSTR = *mut u16;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Serialize)]
-pub struct RECT {
-    pub left: LONG,
-    pub top: LONG,
-    pub right: LONG,
-    pub bottom: LONG,
-}
+// RECT is re-exported from crate::backend::Rect (#[repr(C)], i32 x 4).
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -268,14 +261,7 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct WindowInfo {
-    pub hwnd: isize,
-    pub pid: u32,
-    pub process: String,
-    pub title: String,
-    pub rect: RECT,
-}
+// WindowInfo is re-exported from crate::backend::WindowInfo.
 
 fn process_name_from_pid(pid: u32) -> String {
     unsafe {
@@ -720,12 +706,7 @@ fn control_type_name(ct: i32) -> &'static str {
     }
 }
 
-pub struct UiaSnapshot {
-    pub tree_text: String,
-    pub element_centers: HashMap<String, (f64, f64)>,
-    pub element_screen_pts: HashMap<String, (i32, i32)>,
-    pub node_count: usize,
-}
+// UiaSnapshot is re-exported from crate::backend::UiaSnapshot.
 
 pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<UiaSnapshot, String> {
     unsafe {
