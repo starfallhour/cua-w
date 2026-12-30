@@ -7,11 +7,11 @@
 
 A tiny, native Rust Windows Computer-Use Agent (CUA) engine and stdio MCP server.
 
-`cua-w` talks directly to raw Win32 FFI (`EnumWindows`, `PrintWindow`, `SendInput`) and COM `IUIAutomation` with only **3 direct crates** (`serde`, `serde_json`, `miniz_oxide` — 13 total transitive crates, 8 linked into the release binary). No `windows-rs`, no `tokio`, no `reqwest`, no Python or Node runtime. It compiles down to a single **~700 KB** release binary with sub-second full window observation.
+`cua-w` talks directly to raw Win32 FFI (`EnumWindows`, `PrintWindow`, `SendInput`) and COM `IUIAutomation` with only **3 direct crates** (`serde`, `serde_json`, `miniz_oxide` — 13 total transitive crates, 8 linked into the release binary). No `windows-rs`, no `tokio`, no `reqwest`, no Python or Node runtime. It compiles down to a single **<1 MB** (~949 KB in v0.1.3) release binary with sub-second full window observation.
 
-## Measured Performance
+## Reference Benchmark (Author Machine)
 
-On a 25-tab Microsoft Edge window (Windows 11):
+Author-measured on Windows 11 (`x86_64`) against a 25-tab Microsoft Edge window. Actual latency depends on hardware, OS load, and the target window's UIA tree depth:
 
 | Stage | Latency | Notes |
 | --- | --- | --- |
@@ -20,9 +20,16 @@ On a 25-tab Microsoft Edge window (Windows 11):
 | COM `IUIAutomation` tree + prune | `807 ms` | Character footprint cut by ~72% |
 | **Full end-to-end observation** | **`895 ms`** | Screenshot + pruned accessibility tree |
 
+Reproduce on your own Windows machine with the built-in benchmark subcommand (e.g., against Edge or built-in Notepad):
+
+```powershell
+cua-w bench --app "Microsoft Edge" --runs 10 --warmup 2
+cua-w bench --app "Notepad" --runs 10 --warmup 2
+```
+
 ## Key Features
 
-- **Minimal dependency footprint** — raw Win32/COM FFI, custom single-pass downscale + PNG encoder (256-entry CRC32 LUT), parallel UIA + screenshot observation, adaptive window settle, and built-in HTTP/1.1 client for any local OpenAI-compatible vision endpoint (`llama-server`, `vllm`, `ollama`, or local proxy).
+- **Minimal dependency footprint** — raw Win32/COM FFI, custom single-pass downscale + PNG encoder (256-entry CRC32 LUT), parallel UIA + screenshot observation, adaptive window settle, and built-in plaintext HTTP/1.1 client (no TLS) for local OpenAI-compatible vision endpoints (`llama-server`, `vllm`, `ollama`, or a local HTTPS reverse proxy).
 - **Token-efficient observation** — UIA tree pruning, screen diff gating, and `vision_mode: "auto"` to skip screenshots when the text tree already carries enough signal.
 - **Built-in safety guardrails** — blocks dangerous hotkeys (`win+r`, `alt+f4`, `ctrl+alt+del`, etc.), sensitive apps (password managers, `regedit`, `taskmgr`), and stops on CAPTCHA/2FA keywords.
 - **stdio MCP server** — mount `cua-w.exe mcp` directly inside Claude Code, Codex, Cursor, or any MCP client.
@@ -40,15 +47,17 @@ The release binary is written to `target\release\cua-w.exe`.
 
 ## Configuration
 
-Copy `config.example.json` to `config.json` and point `api_base_url` at any OpenAI-compatible `http://` endpoint (e.g. `llama-server`, `vllm`, `ollama`, or a local HTTPS proxy). Set your key via the `CUA_W_API_KEY` or `OPENAI_API_KEY` environment variable.
+Copy `config.example.json` to `config.json` and point `api_base_url` at an OpenAI-compatible `http://` endpoint (e.g. `llama-server`, `vllm`, `ollama`, or a local reverse proxy). Set your key via the `CUA_W_API_KEY` or `OPENAI_API_KEY` environment variable.
+
+> **Transport note (HTTP only, no built-in TLS):** To stay at 3 direct crates with zero TLS stack, `cua-w` only speaks plaintext `http://`. Direct `https://` URLs are rejected; non-localhost `http://` hosts are also blocked by default unless `"allow_insecure_http": true` is explicitly set in `config.json`. For remote HTTPS APIs, route through a local reverse proxy on `127.0.0.1`.
 
 ## Usage
 
 ```powershell
-# List visible windows (~13 ms)
+# List visible windows
 cua-w apps
 
-# Capture pruned UIA tree + screenshot (<0.9 s)
+# Capture pruned UIA tree + screenshot
 cua-w state --app "Microsoft Edge"
 
 # Benchmark observation latency (min / p50 / p95 / max / mean)
