@@ -1,5 +1,10 @@
 # cua-w
 
+[![CI](https://img.shields.io/github/actions/workflow/status/starfallhour/cua-w/ci.yml?branch=main&label=CI)](https://github.com/starfallhour/cua-w/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/starfallhour/cua-w?label=release)](https://github.com/starfallhour/cua-w/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/starfallhour/cua-w?color=yellow)](LICENSE)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4)
+
 A tiny, native Rust Windows Computer-Use Agent (CUA) engine and stdio MCP server.
 
 `cua-w` talks directly to raw Win32 FFI (`EnumWindows`, `PrintWindow`, `SendInput`) and COM `IUIAutomation` with only **3 direct crates** (`serde`, `serde_json`, `miniz_oxide` — 13 total transitive crates, 8 linked into the release binary). No `windows-rs`, no `tokio`, no `reqwest`, no Python or Node runtime. It compiles down to a single **~700 KB** release binary with sub-second full window observation.
