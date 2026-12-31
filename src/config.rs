@@ -88,6 +88,9 @@ fn default_max_tokens() -> u32 {
 fn default_timeout() -> u64 {
     60
 }
+fn default_http_max_retries() -> usize {
+    2
+}
 fn default_app() -> String {
     "Microsoft Edge".to_string()
 }
@@ -180,6 +183,8 @@ pub struct CuaConfig {
     pub max_tokens: u32,
     #[serde(default = "default_timeout")]
     pub http_timeout_s: u64,
+    #[serde(default = "default_http_max_retries")]
+    pub http_max_retries: usize,
     #[serde(default = "default_app")]
     pub default_app: String,
     #[serde(default = "default_max_steps")]

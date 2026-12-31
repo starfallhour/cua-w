@@ -4,7 +4,11 @@ use cua_w::config::{
     check_app_safety, check_step_safety, load_config, normalize_hotkey, redact_text, CuaConfig,
 };
 use cua_w::diff::{compute_uia_diff, estimate_tokens, format_compact_history, prune_uia_tree};
-use cua_w::llm::{build_chat_payload, decode_chunked, extract_json_object, parse_host_port_prefix};
+use cua_w::llm::{
+    build_chat_payload, call_llm_vision_cached, check_llm_models, decode_chunked,
+    extract_json_object, is_retryable_status, parse_host_port_prefix, parse_retry_after_ms,
+    reset_http_pool,
+};
 use cua_w::png_enc::{base64_encode, encode_bgra_to_png};
 use cua_w::{truncate_utf8, validate_norm_coords};
 use serde_json::json;
@@ -717,4 +721,343 @@ fn test_efficiency_config_defaults_include_kv_cache_fields() {
     let ex = sample_cfg();
     assert!(ex.efficiency.cache_prompt);
     assert_eq!(ex.efficiency.compact_history_turns, 5);
+}
+
+// ---------- v0.1.6 HTTP/1.1 Keep-Alive & transient retry (8) ----------
+
+fn read_mock_http_request(reader: &mut std::io::BufReader<std::net::TcpStream>) -> bool {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    let mut content_len = 0usize;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return false,
+            Ok(_) => {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    if content_len > 0 {
+        let mut body = vec![0u8; content_len];
+        if reader.read_exact(&mut body).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn test_config_default_http_max_retries() {
+    let cfg = default_cfg();
+    assert_eq!(cfg.http_max_retries, 2);
+    let ex = sample_cfg();
+    assert_eq!(ex.http_max_retries, 2);
+}
+
+#[test]
+fn test_retryable_status_and_retry_after_parsing() {
+    assert!(is_retryable_status(408));
+    assert!(is_retryable_status(429));
+    assert!(is_retryable_status(502));
+    assert!(is_retryable_status(503));
+    assert!(is_retryable_status(504));
+    assert!(!is_retryable_status(200));
+    assert!(!is_retryable_status(400));
+    assert!(!is_retryable_status(401));
+    assert!(!is_retryable_status(404));
+    assert!(!is_retryable_status(500));
+
+    assert_eq!(
+        parse_retry_after_ms("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\n\r\n"),
+        Some(0)
+    );
+    assert_eq!(
+        parse_retry_after_ms("HTTP/1.1 429 Too Many Requests\r\nretry-after: 2\r\n\r\n"),
+        Some(2000)
+    );
+    assert_eq!(
+        parse_retry_after_ms("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 999\r\n\r\n"),
+        Some(5000)
+    );
+    assert_eq!(
+        parse_retry_after_ms("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"),
+        None
+    );
+}
+
+#[test]
+fn test_http_keep_alive_reuses_single_tcp_connection() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    reset_http_pool();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut reader = BufReader::new(stream);
+        let body = r#"{"data":[{"id":"gpt-4o-mini"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        for _ in 0..2 {
+            assert!(read_mock_http_request(&mut reader));
+            reader.get_mut().write_all(resp.as_bytes()).unwrap();
+            reader.get_mut().flush().unwrap();
+        }
+    });
+
+    let mut cfg = default_cfg();
+    cfg.api_base_url = format!("http://127.0.0.1:{port}/v1");
+
+    let (c1, f1) = check_llm_models(&cfg, "gpt-4o-mini").unwrap();
+    let (c2, f2) = check_llm_models(&cfg, "gpt-4o-mini").unwrap();
+    assert_eq!((c1, f1), (1, true));
+    assert_eq!((c2, f2), (1, true));
+
+    reset_http_pool();
+    srv.join().unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_http_keep_alive_recovers_from_stale_server_close() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    reset_http_pool();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let srv = thread::spawn(move || {
+        let body = r#"{"data":[{"id":"m1"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            assert!(read_mock_http_request(&mut reader));
+            reader.get_mut().write_all(resp.as_bytes()).unwrap();
+            reader.get_mut().flush().unwrap();
+            // Immediately drop connection despite keep-alive header to simulate idle peer close.
+        }
+    });
+
+    let mut cfg = default_cfg();
+    cfg.api_base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.http_max_retries = 0;
+
+    assert_eq!(check_llm_models(&cfg, "m1").unwrap(), (1, true));
+    assert_eq!(check_llm_models(&cfg, "m1").unwrap(), (1, true));
+
+    reset_http_pool();
+    srv.join().unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_http_retries_transient_429_with_retry_after() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    reset_http_pool();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+
+        assert!(read_mock_http_request(&mut reader));
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        let r1 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\nrate-wait";
+        reader.get_mut().write_all(r1.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+
+        assert!(read_mock_http_request(&mut reader));
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        let ok_body = r#"{"choices":[{"message":{"content":"{\"status\":\"done\",\"thought\":\"ok\",\"steps\":[]}"}}]}"#;
+        let r2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        reader.get_mut().write_all(r2.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+    });
+
+    let mut cfg = default_cfg();
+    cfg.api_base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.http_max_retries = 2;
+
+    let (parsed, _, _) =
+        call_llm_vision_cached(&cfg, "m1", "sys", Some("Goal: test"), "state", None).unwrap();
+    assert_eq!(parsed["status"], "done");
+    reset_http_pool();
+    srv.join().unwrap();
+    assert_eq!(req_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_http_retries_transient_503_and_reads_chunked_response() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    reset_http_pool();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+
+        assert!(read_mock_http_request(&mut reader));
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        let r1 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy";
+        reader.get_mut().write_all(r1.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+
+        assert!(read_mock_http_request(&mut reader));
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        let part1 = r#"{"choices":[{"message":{"content":"#;
+        let part2 = r#""{\"status\":\"done\",\"steps\":[]}"}}]}"#;
+        let r2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2
+        );
+        reader.get_mut().write_all(r2.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+    });
+
+    let mut cfg = default_cfg();
+    cfg.api_base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.http_max_retries = 2;
+
+    let (parsed, _, _) = call_llm_vision_cached(&cfg, "m1", "sys", None, "state", None).unwrap();
+    assert_eq!(parsed["status"], "done");
+    reset_http_pool();
+    srv.join().unwrap();
+    assert_eq!(req_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_http_does_not_retry_non_retryable_400() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    reset_http_pool();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_mock_http_request(&mut reader));
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        let r1 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad payload";
+        reader.get_mut().write_all(r1.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+    });
+
+    let mut cfg = default_cfg();
+    cfg.api_base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.http_max_retries = 3;
+
+    let err = call_llm_vision_cached(&cfg, "m1", "sys", None, "state", None).unwrap_err();
+    assert!(err.contains("HTTP 400"));
+    reset_http_pool();
+    srv.join().unwrap();
+    assert_eq!(req_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_http_respects_zero_max_retries() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    reset_http_pool();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_mock_http_request(&mut reader));
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        let r1 = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+        reader.get_mut().write_all(r1.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+    });
+
+    let mut cfg = default_cfg();
+    cfg.api_base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.http_max_retries = 0;
+
+    let err = call_llm_vision_cached(&cfg, "m1", "sys", None, "state", None).unwrap_err();
+    assert!(err.contains("HTTP 503"));
+    reset_http_pool();
+    srv.join().unwrap();
+    assert_eq!(req_count.load(Ordering::SeqCst), 1);
 }

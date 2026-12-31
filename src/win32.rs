@@ -1457,21 +1457,9 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
 /// Attempts native COM IUIAutomation::ElementFromPoint -> walk up to 3 parent levels ->
 /// InvokePattern (10000) / SelectionItemPattern (10010) / TogglePattern (10015) / ExpandCollapsePattern (10005).
 /// Works even when Windows SendInput is blocked (e.g. locked desktop / LogonUI).
+/// Reuses the thread-local COM `IUIAutomation` session to avoid repeated `CoCreateInstance` overhead.
 pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
-    unsafe {
-        let _co_guard = CoInitGuard::init_mta();
-        let mut uia_ptr: *mut c_void = null_mut();
-        let hr = CoCreateInstance(
-            &CLSID_CUIAUTOMATION,
-            null_mut(),
-            1 | 4,
-            &IID_IUIAUTOMATION,
-            &mut uia_ptr,
-        );
-        if hr < 0 || uia_ptr.is_null() {
-            return Err("CoCreateInstance failed".to_string());
-        }
-        let uia = uia_ptr as *mut ComObj;
+    with_uia_session(|uia, _, _| unsafe {
         // IUIAutomation::ElementFromPoint = 7, get_ControlViewWalker = 14
         let elem_from_pt: extern "system" fn(*mut ComObj, POINT, *mut *mut ComObj) -> HRESULT =
             std::mem::transmute(*(*uia).vtable.add(7));
@@ -1481,7 +1469,6 @@ pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
         let mut cur_elem: *mut ComObj = null_mut();
         let hr_el = elem_from_pt(uia, POINT { x: px, y: py }, &mut cur_elem);
         if hr_el < 0 || cur_elem.is_null() {
-            com_release(uia);
             return Err("ElementFromPoint returned null".to_string());
         }
 
@@ -1536,31 +1523,18 @@ pub fn uia_invoke_at_point(px: i32, py: i32) -> Result<(), String> {
         if !walker.is_null() {
             com_release(walker);
         }
-        com_release(uia);
         if succeeded {
             Ok(())
         } else {
             Err("No UIA Invoke/Select/Toggle/Expand pattern on element or ancestors".to_string())
         }
-    }
+    })
 }
 
 /// Sets text on the currently focused UIA element via ValuePattern::SetValue (works even while locked).
+/// Reuses the thread-local COM `IUIAutomation` session and batched `CacheRequest` on locked-desktop fallback.
 pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
-    unsafe {
-        let _co_guard = CoInitGuard::init_mta();
-        let mut uia_ptr: *mut c_void = null_mut();
-        let hr = CoCreateInstance(
-            &CLSID_CUIAUTOMATION,
-            null_mut(),
-            1 | 4,
-            &IID_IUIAUTOMATION,
-            &mut uia_ptr,
-        );
-        if hr < 0 || uia_ptr.is_null() {
-            return Err("CoCreateInstance failed".to_string());
-        }
-        let uia = uia_ptr as *mut ComObj;
+    with_uia_session(|uia, _, invoke_cache_req| unsafe {
         // IUIAutomation::GetFocusedElement is vtable index 8
         let get_focused: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
             std::mem::transmute(*(*uia).vtable.add(8));
@@ -1573,47 +1547,71 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
             let px = (packed & 0xFFFF_FFFF) as u32 as i32;
             let py = (packed >> 32) as u32 as i32;
             if last_hwnd != 0 {
-                let elem_from_hwnd: extern "system" fn(
-                    *mut ComObj,
-                    HWND,
-                    *mut *mut ComObj,
-                ) -> HRESULT = std::mem::transmute(*(*uia).vtable.add(6));
-                let get_walker: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
-                    std::mem::transmute(*(*uia).vtable.add(14));
-                let mut root_elem: *mut ComObj = null_mut();
-                let mut walker: *mut ComObj = null_mut();
-                let got_root =
-                    elem_from_hwnd(uia, last_hwnd, &mut root_elem) >= 0 && !root_elem.is_null();
-                let got_walker = got_root && get_walker(uia, &mut walker) >= 0 && !walker.is_null();
-                if got_root && !got_walker {
-                    com_release(root_elem);
-                    root_elem = null_mut();
+                // Prefer batched CacheRequest (Full mode) to avoid 1400+ cross-process COM round-trips
+                let mut cached_root: *mut ComObj = null_mut();
+                if !invoke_cache_req.is_null() {
+                    let elem_from_hwnd_cache: extern "system" fn(
+                        *mut ComObj,
+                        HWND,
+                        *mut ComObj,
+                        *mut *mut ComObj,
+                    ) -> HRESULT = std::mem::transmute(*(*uia).vtable.add(10));
+                    let hr_cached =
+                        elem_from_hwnd_cache(uia, last_hwnd, invoke_cache_req, &mut cached_root);
+                    if hr_cached < 0 && !cached_root.is_null() {
+                        com_release(cached_root);
+                        cached_root = null_mut();
+                    }
                 }
-                if got_walker {
-                    let get_first_child: extern "system" fn(
+
+                let (root_elem, walker, use_cache) = if !cached_root.is_null() {
+                    (cached_root, null_mut(), true)
+                } else {
+                    let elem_from_hwnd: extern "system" fn(
                         *mut ComObj,
-                        *mut ComObj,
+                        HWND,
                         *mut *mut ComObj,
-                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
-                    let get_next_sibling: extern "system" fn(
-                        *mut ComObj,
-                        *mut ComObj,
-                        *mut *mut ComObj,
-                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
+                    ) -> HRESULT = std::mem::transmute(*(*uia).vtable.add(6));
+                    let get_walker: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
+                        std::mem::transmute(*(*uia).vtable.add(14));
+                    let mut root: *mut ComObj = null_mut();
+                    let mut w: *mut ComObj = null_mut();
+                    let got_root =
+                        elem_from_hwnd(uia, last_hwnd, &mut root) >= 0 && !root.is_null();
+                    let got_walker = got_root && get_walker(uia, &mut w) >= 0 && !w.is_null();
+                    if got_root && !got_walker {
+                        com_release(root);
+                        (null_mut(), null_mut(), false)
+                    } else if got_walker {
+                        (root, w, false)
+                    } else {
+                        (null_mut(), null_mut(), false)
+                    }
+                };
+
+                if !root_elem.is_null() {
                     let mut best_edit: (*mut ComObj, i64) = (null_mut(), i64::MAX);
                     let mut queue: VecDeque<(*mut ComObj, usize, bool)> = VecDeque::new();
                     queue.push_back((root_elem, 0, false));
                     let mut visited = 0usize;
+                    let max_nodes = 1400usize;
+                    let mut children_buf: Vec<*mut ComObj> = Vec::with_capacity(32);
+
                     while let Some((cur, depth, parent_in_doc)) = queue.pop_front() {
                         visited += 1;
-                        if visited > 1400 {
+                        if visited > max_nodes {
                             com_release(cur);
                             break;
                         }
+                        let (ct_idx, rect_idx) = if use_cache {
+                            (53usize, 75usize)
+                        } else {
+                            (21usize, 43usize)
+                        };
                         let get_ct: extern "system" fn(*mut ComObj, *mut i32) -> HRESULT =
-                            std::mem::transmute(*(*cur).vtable.add(21));
+                            std::mem::transmute(*(*cur).vtable.add(ct_idx));
                         let get_rect: extern "system" fn(*mut ComObj, *mut RECT) -> HRESULT =
-                            std::mem::transmute(*(*cur).vtable.add(43));
+                            std::mem::transmute(*(*cur).vtable.add(rect_idx));
                         let mut ct: i32 = 0;
                         let _ = get_ct(cur, &mut ct);
                         let mut r = RECT::default();
@@ -1638,31 +1636,46 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
                                 best_edit = (cur, area);
                             }
                         }
-                        if depth < 24 && visited + queue.len() < 1400 {
-                            let mut child: *mut ComObj = null_mut();
-                            if get_first_child(walker, cur, &mut child) >= 0 && !child.is_null() {
-                                let mut children: Vec<*mut ComObj> = Vec::new();
-                                let mut c = child;
-                                let mut sib = 0usize;
-                                while !c.is_null()
-                                    && sib < 120
-                                    && visited + queue.len() + children.len() < 1400
+                        if depth < 24 && visited + queue.len() < max_nodes {
+                            let budget = (max_nodes - visited - queue.len()).min(120);
+                            children_buf.clear();
+                            if use_cache {
+                                collect_cached_children(cur, budget, &mut children_buf);
+                            } else {
+                                let get_first_child: extern "system" fn(
+                                    *mut ComObj,
+                                    *mut ComObj,
+                                    *mut *mut ComObj,
+                                )
+                                    -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
+                                let get_next_sibling: extern "system" fn(
+                                    *mut ComObj,
+                                    *mut ComObj,
+                                    *mut *mut ComObj,
+                                )
+                                    -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
+                                let mut child: *mut ComObj = null_mut();
+                                if get_first_child(walker, cur, &mut child) >= 0 && !child.is_null()
                                 {
-                                    let mut next: *mut ComObj = null_mut();
-                                    let _ = get_next_sibling(walker, c, &mut next);
-                                    children.push(c);
-                                    c = next;
-                                    sib += 1;
+                                    let mut c = child;
+                                    while !c.is_null() && children_buf.len() < budget {
+                                        let mut next: *mut ComObj = null_mut();
+                                        let _ = get_next_sibling(walker, c, &mut next);
+                                        children_buf.push(c);
+                                        c = next;
+                                    }
+                                    if !c.is_null() {
+                                        com_release(c);
+                                    }
                                 }
-                                if !c.is_null() {
-                                    com_release(c);
-                                }
+                            }
+                            if !children_buf.is_empty() {
                                 if in_doc {
-                                    for ch in children.into_iter().rev() {
+                                    for ch in children_buf.drain(..).rev() {
                                         queue.push_front((ch, depth + 1, true));
                                     }
                                 } else {
-                                    for ch in children {
+                                    for ch in children_buf.drain(..) {
                                         queue.push_back((ch, depth + 1, false));
                                     }
                                 }
@@ -1681,7 +1694,6 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
             }
         }
         if elem.is_null() {
-            com_release(uia);
             return Err("GetFocusedElement and hwnd fallback returned null".to_string());
         }
         let get_pat: extern "system" fn(*mut ComObj, i32, *mut *mut ComObj) -> HRESULT =
@@ -1709,9 +1721,8 @@ pub fn uia_set_value_focused(text: &str) -> Result<(), String> {
             Err("Focused element has no ValuePattern".to_string())
         };
         com_release(elem);
-        com_release(uia);
         res
-    }
+    })
 }
 
 pub fn click_screen_pt(hwnd: HWND, px: i32, py: i32, right_click: bool) -> Result<(), String> {

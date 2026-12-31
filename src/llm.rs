@@ -1,9 +1,77 @@
 use crate::config::{redact_text, resolve_api_key, CuaConfig};
 use crate::png_enc::base64_encode_with_prefix;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::cell::RefCell;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::thread;
 use std::time::{Duration, Instant};
+
+const KEEP_ALIVE_IDLE_MAX: Duration = Duration::from_secs(45);
+const MAX_RETRY_BACKOFF_MS: u64 = 5_000;
+
+struct PooledConn {
+    host: String,
+    port: u16,
+    reader: BufReader<TcpStream>,
+    last_used: Instant,
+}
+
+thread_local! {
+    static HTTP_CONN: RefCell<Option<PooledConn>> = const { RefCell::new(None) };
+}
+
+/// Clears the current thread's cached HTTP/1.1 Keep-Alive connection.
+pub fn reset_http_pool() {
+    HTTP_CONN.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+/// Returns true for transient HTTP status codes safe to retry with backoff.
+pub fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 502 | 503 | 504)
+}
+
+/// Parses an integer-seconds `Retry-After` header value into clamped milliseconds.
+pub fn parse_retry_after_ms(header_str: &str) -> Option<u64> {
+    for line in header_str.lines() {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("retry-after") {
+                if let Ok(secs) = val.trim().parse::<u64>() {
+                    return Some(secs.saturating_mul(1000).min(MAX_RETRY_BACKOFF_MS));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_transient_io_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::Interrupted
+    )
+}
+
+enum HttpAttemptError {
+    Transient(String),
+    Fatal(String),
+}
+
+impl HttpAttemptError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Transient(s) | Self::Fatal(s) => s,
+        }
+    }
+}
 
 fn has_crlf(s: &str) -> bool {
     s.bytes().any(|b| b == b'\r' || b == b'\n')
@@ -80,37 +148,355 @@ pub fn parse_host_port_prefix(
     Ok((host, port, prefix.to_string()))
 }
 
-fn http_request(
+fn open_tcp_stream(host: &str, port: u16, timeout_s: u64) -> Result<TcpStream, HttpAttemptError> {
+    let addr = format!("{host}:{port}");
+    let connect_dur = Duration::from_secs(timeout_s.clamp(3, 15));
+    let mut addrs = addr.to_socket_addrs().map_err(|e| {
+        HttpAttemptError::Fatal(format!("DNS/address resolve for {addr} failed: {e}"))
+    })?;
+    let sock_addr = addrs
+        .next()
+        .ok_or_else(|| HttpAttemptError::Fatal(format!("No socket address resolved for {addr}")))?;
+
+    let stream = TcpStream::connect_timeout(&sock_addr, connect_dur).map_err(|e| {
+        let msg = format!("TCP connect to {addr} failed: {e}");
+        if is_transient_io_err(&e) {
+            HttpAttemptError::Transient(msg)
+        } else {
+            HttpAttemptError::Fatal(msg)
+        }
+    })?;
+    let dur = Duration::from_secs(timeout_s.max(3));
+    let _ = stream.set_read_timeout(Some(dur));
+    let _ = stream.set_write_timeout(Some(dur));
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+fn take_pooled_conn(host: &str, port: u16, timeout_s: u64) -> Option<BufReader<TcpStream>> {
+    HTTP_CONN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let conn = guard.take()?;
+        if conn.host == host && conn.port == port && conn.last_used.elapsed() < KEEP_ALIVE_IDLE_MAX
+        {
+            let dur = Duration::from_secs(timeout_s.max(3));
+            let _ = conn.reader.get_ref().set_read_timeout(Some(dur));
+            let _ = conn.reader.get_ref().set_write_timeout(Some(dur));
+            Some(conn.reader)
+        } else {
+            None
+        }
+    })
+}
+
+fn return_pooled_conn(host: &str, port: u16, reader: BufReader<TcpStream>) {
+    HTTP_CONN.with(|slot| {
+        *slot.borrow_mut() = Some(PooledConn {
+            host: host.to_string(),
+            port,
+            reader,
+            last_used: Instant::now(),
+        });
+    });
+}
+
+fn read_header_block(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    let mut header = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            if header.is_empty() {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "EOF before HTTP response headers",
+                ));
+            }
+            break;
+        }
+        header.push_str(&line);
+        if header.len() > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "HTTP response headers exceed 64 KiB",
+            ));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    Ok(header)
+}
+
+fn read_chunked_stream(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, HttpAttemptError> {
+    let mut out = Vec::new();
+    let mut size_line = String::new();
+    loop {
+        size_line.clear();
+        let n = reader.read_line(&mut size_line).map_err(|e| {
+            let msg = format!("HTTP chunk size read failed: {e}");
+            if is_transient_io_err(&e) {
+                HttpAttemptError::Transient(msg)
+            } else {
+                HttpAttemptError::Fatal(msg)
+            }
+        })?;
+        if n == 0 {
+            return Err(HttpAttemptError::Transient(
+                "Unexpected EOF reading chunk size".to_string(),
+            ));
+        }
+        let size_str = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| HttpAttemptError::Fatal(format!("Invalid hex chunk size '{size_str}'")))?;
+        if size == 0 {
+            // Drain trailing headers until empty line.
+            loop {
+                size_line.clear();
+                let tn = reader.read_line(&mut size_line).map_err(|e| {
+                    let msg = format!("HTTP chunk trailer read failed: {e}");
+                    if is_transient_io_err(&e) {
+                        HttpAttemptError::Transient(msg)
+                    } else {
+                        HttpAttemptError::Fatal(msg)
+                    }
+                })?;
+                if tn == 0 || size_line == "\r\n" || size_line == "\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader.read_exact(&mut out[start..]).map_err(|e| {
+            let msg = format!("HTTP chunk body read failed: {e}");
+            if is_transient_io_err(&e) {
+                HttpAttemptError::Transient(msg)
+            } else {
+                HttpAttemptError::Fatal(msg)
+            }
+        })?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|e| {
+            let msg = format!("HTTP chunk CRLF read failed: {e}");
+            if is_transient_io_err(&e) {
+                HttpAttemptError::Transient(msg)
+            } else {
+                HttpAttemptError::Fatal(msg)
+            }
+        })?;
+        if &crlf != b"\r\n" {
+            return Err(HttpAttemptError::Fatal(
+                "Malformed chunked response (missing trailing CRLF)".to_string(),
+            ));
+        }
+    }
+}
+
+fn send_and_read_on_conn(
+    reader: &mut BufReader<TcpStream>,
+    req_headers: &[u8],
+    payload: &[u8],
+) -> Result<(u16, String, String, bool), HttpAttemptError> {
+    {
+        let stream = reader.get_mut();
+        stream.write_all(req_headers).map_err(|e| {
+            let msg = format!("HTTP write header failed: {e}");
+            if is_transient_io_err(&e) {
+                HttpAttemptError::Transient(msg)
+            } else {
+                HttpAttemptError::Fatal(msg)
+            }
+        })?;
+        if !payload.is_empty() {
+            stream.write_all(payload).map_err(|e| {
+                let msg = format!("HTTP write body failed: {e}");
+                if is_transient_io_err(&e) {
+                    HttpAttemptError::Transient(msg)
+                } else {
+                    HttpAttemptError::Fatal(msg)
+                }
+            })?;
+        }
+        stream.flush().map_err(|e| {
+            let msg = format!("HTTP flush failed: {e}");
+            if is_transient_io_err(&e) {
+                HttpAttemptError::Transient(msg)
+            } else {
+                HttpAttemptError::Fatal(msg)
+            }
+        })?;
+    }
+
+    // Skip interim 1xx (e.g. 100 Continue) headers if present.
+    let (header_str, status) = loop {
+        let hdr = read_header_block(reader).map_err(|e| {
+            let msg = format!("HTTP read header failed: {e}");
+            if is_transient_io_err(&e) {
+                HttpAttemptError::Transient(msg)
+            } else {
+                HttpAttemptError::Fatal(msg)
+            }
+        })?;
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if (100..200).contains(&code) {
+            continue;
+        }
+        break (hdr, code);
+    };
+
+    let status_line = header_str.lines().next().unwrap_or("");
+    let is_http10 = status_line.starts_with("HTTP/1.0");
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+
+    for line in header_str.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let n = name.trim();
+            let v = val.trim();
+            if n.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if n.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = v.parse::<usize>() {
+                    content_length = Some(len);
+                }
+            } else if n.eq_ignore_ascii_case("connection") {
+                let low = v.to_ascii_lowercase();
+                if low.contains("close") {
+                    conn_close = true;
+                }
+                if low.contains("keep-alive") {
+                    conn_keep_alive = true;
+                }
+            }
+        }
+    }
+
+    let server_keeps_alive = if conn_close {
+        false
+    } else if is_http10 {
+        conn_keep_alive
+    } else {
+        true
+    };
+
+    let (body_bytes, can_reuse) = if is_chunked {
+        let bytes = read_chunked_stream(reader)?;
+        (bytes, server_keeps_alive)
+    } else if let Some(len) = content_length {
+        let mut bytes = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut bytes).map_err(|e| {
+                let msg = format!("HTTP read body failed: {e}");
+                if is_transient_io_err(&e) {
+                    HttpAttemptError::Transient(msg)
+                } else {
+                    HttpAttemptError::Fatal(msg)
+                }
+            })?;
+        }
+        (bytes, server_keeps_alive)
+    } else if matches!(status, 204 | 304) {
+        (Vec::new(), server_keeps_alive)
+    } else {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(|e| {
+            let msg = format!("HTTP read failed: {e}");
+            if is_transient_io_err(&e) {
+                HttpAttemptError::Transient(msg)
+            } else {
+                HttpAttemptError::Fatal(msg)
+            }
+        })?;
+        (bytes, false)
+    };
+
+    Ok((
+        status,
+        String::from_utf8_lossy(&body_bytes).to_string(),
+        header_str,
+        can_reuse,
+    ))
+}
+
+fn http_request_once(
     host: &str,
     port: u16,
-    method: &str,
-    path: &str,
-    api_key: Option<&str>,
-    body: Option<&[u8]>,
+    req_headers: &[u8],
+    payload: &[u8],
     timeout_s: u64,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String, String), HttpAttemptError> {
+    if let Some(mut pooled) = take_pooled_conn(host, port, timeout_s) {
+        match send_and_read_on_conn(&mut pooled, req_headers, payload) {
+            Ok((status, body, header_str, can_reuse)) => {
+                if can_reuse {
+                    return_pooled_conn(host, port, pooled);
+                }
+                return Ok((status, body, header_str));
+            }
+            Err(HttpAttemptError::Transient(_)) => {
+                // Stale Keep-Alive socket closed by peer; transparently open a fresh connection.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let stream = open_tcp_stream(host, port, timeout_s)?;
+    let mut reader = BufReader::new(stream);
+    let (status, body, header_str, can_reuse) =
+        send_and_read_on_conn(&mut reader, req_headers, payload)?;
+    if can_reuse {
+        return_pooled_conn(host, port, reader);
+    }
+    Ok((status, body, header_str))
+}
+
+struct HttpReq<'a> {
+    host: &'a str,
+    port: u16,
+    method: &'a str,
+    path: &'a str,
+    api_key: Option<&'a str>,
+    body: Option<&'a [u8]>,
+    timeout_s: u64,
+    max_retries: usize,
+}
+
+fn http_request(spec: &HttpReq<'_>) -> Result<(u16, String), String> {
+    let HttpReq {
+        host,
+        port,
+        method,
+        path,
+        api_key,
+        body,
+        timeout_s,
+        max_retries,
+    } = *spec;
     if has_crlf(host) || has_crlf(path) || api_key.is_some_and(has_crlf) {
         return Err("Refusing HTTP header containing CR/LF".to_string());
     }
 
-    let addr = format!("{host}:{port}");
-    let connect_dur = Duration::from_secs(timeout_s.clamp(3, 15));
-    let mut addrs = addr
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS/address resolve for {addr} failed: {e}"))?;
-    let sock_addr = addrs
-        .next()
-        .ok_or_else(|| format!("No socket address resolved for {addr}"))?;
-
-    let mut stream = TcpStream::connect_timeout(&sock_addr, connect_dur)
-        .map_err(|e| format!("TCP connect to {addr} failed: {e}"))?;
-    let dur = Duration::from_secs(timeout_s.max(3));
-    let _ = stream.set_read_timeout(Some(dur));
-    let _ = stream.set_write_timeout(Some(dur));
-
     let payload = body.unwrap_or(&[]);
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: keep-alive\r\nAccept: application/json\r\n"
     );
     if let Some(k) = api_key {
         req.push_str(&format!("Authorization: Bearer {k}\r\n"));
@@ -120,64 +506,35 @@ fn http_request(
         req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
     }
     req.push_str("\r\n");
+    let req_bytes = req.into_bytes();
 
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("HTTP write header failed: {e}"))?;
-    if !payload.is_empty() {
-        stream
-            .write_all(payload)
-            .map_err(|e| format!("HTTP write body failed: {e}"))?;
-    }
-    stream
-        .flush()
-        .map_err(|e| format!("HTTP flush failed: {e}"))?;
-
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("HTTP read failed: {e}"))?;
-
-    // Skip interim 100 Continue headers if present.
-    let mut slice: &[u8] = &raw;
-    let (header_str, body_bytes) = loop {
-        let split_pos = slice
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "Malformed HTTP response (no header boundary)".to_string())?;
-        let hdr = String::from_utf8_lossy(&slice[..split_pos]).to_string();
-        let rest = &slice[split_pos + 4..];
-        let code = hdr
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        if code == 100 {
-            slice = rest;
-            continue;
+    for attempt in 0..=max_retries {
+        match http_request_once(host, port, &req_bytes, payload, timeout_s) {
+            Ok((status, resp_body, header_str)) => {
+                if is_retryable_status(status) && attempt < max_retries {
+                    let delay_ms = parse_retry_after_ms(&header_str).unwrap_or_else(|| {
+                        (200u64.saturating_mul(1u64 << attempt.min(4))).min(2_000)
+                    });
+                    if delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    continue;
+                }
+                return Ok((status, resp_body));
+            }
+            Err(HttpAttemptError::Transient(msg)) => {
+                if attempt < max_retries {
+                    let delay_ms = (200u64.saturating_mul(1u64 << attempt.min(4))).min(2_000);
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+                return Err(msg);
+            }
+            Err(e) => return Err(e.into_string()),
         }
-        break (hdr, rest);
-    };
+    }
 
-    let status = header_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-
-    let is_chunked = header_str.lines().any(|l| {
-        let low = l.to_lowercase();
-        low.starts_with("transfer-encoding:") && low.contains("chunked")
-    });
-    let decoded = if is_chunked {
-        decode_chunked(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-
-    Ok((status, String::from_utf8_lossy(&decoded).to_string()))
+    Err("HTTP request exhausted retries".to_string())
 }
 
 pub fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
@@ -223,7 +580,16 @@ pub fn check_llm_models(cfg: &CuaConfig, target_model: &str) -> Result<(usize, b
     } else {
         Some(api_key.as_str())
     };
-    let (status, body) = http_request(&host, port, "GET", &path, key_opt, None, 5)?;
+    let (status, body) = http_request(&HttpReq {
+        host: &host,
+        port,
+        method: "GET",
+        path: &path,
+        api_key: key_opt,
+        body: None,
+        timeout_s: 5,
+        max_retries: cfg.http_max_retries,
+    })?;
     if status != 200 {
         return Err(format!("GET /models returned HTTP {status}"));
     }
@@ -329,15 +695,16 @@ pub fn call_llm_vision_cached(
 
     let t0 = Instant::now();
     let path = format!("{prefix}/chat/completions");
-    let (status, body) = http_request(
-        &host,
+    let (status, body) = http_request(&HttpReq {
+        host: &host,
         port,
-        "POST",
-        &path,
-        key_opt,
-        Some(&payload_bytes),
-        cfg.http_timeout_s,
-    )?;
+        method: "POST",
+        path: &path,
+        api_key: key_opt,
+        body: Some(&payload_bytes),
+        timeout_s: cfg.http_timeout_s,
+        max_retries: cfg.http_max_retries,
+    })?;
     let latency_ms = t0.elapsed().as_millis() as u64;
 
     if !(200..300).contains(&status) {
