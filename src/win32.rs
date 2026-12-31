@@ -692,7 +692,7 @@ fn is_all_black_bgra(buf: &[u8]) -> bool {
 }
 
 // =========================================================================
-// Direct COM IUIAutomation Tree Walker (zero crate dependency, <40ms)
+// Direct COM IUIAutomation Tree Walker (zero crate dependency, CacheRequest batched)
 // =========================================================================
 
 const CLSID_CUIAUTOMATION: GUID = GUID {
@@ -702,12 +702,28 @@ const CLSID_CUIAUTOMATION: GUID = GUID {
     data4: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E],
 };
 
+// Windows 8+ CUIAutomation8 (implements IUIAutomation with improved connection handling)
+const CLSID_CUIAUTOMATION8: GUID = GUID {
+    data1: 0xE22AD333,
+    data2: 0xB25F,
+    data3: 0x460C,
+    data4: [0x83, 0xD0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xC9],
+};
+
 const IID_IUIAUTOMATION: GUID = GUID {
     data1: 0x30CBE57D,
     data2: 0xD9D0,
     data3: 0x452A,
     data4: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE],
 };
+
+const UIA_BOUNDING_RECTANGLE_PROPERTY_ID: i32 = 30001;
+const UIA_CONTROL_TYPE_PROPERTY_ID: i32 = 30003;
+const UIA_NAME_PROPERTY_ID: i32 = 30005;
+
+const TREE_SCOPE_SUBTREE: i32 = 0x1 | 0x2 | 0x4; // Element | Children | Descendants
+const AUTOMATION_ELEMENT_MODE_NONE: i32 = 0;
+const AUTOMATION_ELEMENT_MODE_FULL: i32 = 1;
 
 #[repr(C)]
 struct ComObj {
@@ -720,6 +736,185 @@ unsafe fn com_release(obj: *mut ComObj) {
             std::mem::transmute(*(*obj).vtable.add(2));
         release(obj);
     }
+}
+
+unsafe fn create_uia_instance() -> Result<*mut ComObj, String> {
+    let mut uia_ptr: *mut c_void = null_mut();
+    let hr8 = CoCreateInstance(
+        &CLSID_CUIAUTOMATION8,
+        null_mut(),
+        1 | 4, // CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER
+        &IID_IUIAUTOMATION,
+        &mut uia_ptr,
+    );
+    if hr8 >= 0 && !uia_ptr.is_null() {
+        return Ok(uia_ptr as *mut ComObj);
+    }
+    uia_ptr = null_mut();
+    let hr = CoCreateInstance(
+        &CLSID_CUIAUTOMATION,
+        null_mut(),
+        1 | 4,
+        &IID_IUIAUTOMATION,
+        &mut uia_ptr,
+    );
+    if hr < 0 || uia_ptr.is_null() {
+        return Err(format!(
+            "CoCreateInstance(IUIAutomation) failed: 0x{:08X}",
+            hr as u32
+        ));
+    }
+    Ok(uia_ptr as *mut ComObj)
+}
+
+/// Builds an `IUIAutomationCacheRequest` scoped to `TreeScope_Subtree` with `ControlViewCondition`
+/// so an entire window's accessibility tree is fetched in a single cross-process COM call.
+unsafe fn build_uia_cache_request(
+    uia: *mut ComObj,
+    include_name: bool,
+    full_element_mode: bool,
+) -> Option<*mut ComObj> {
+    // IUIAutomation::CreateCacheRequest = 20, get_ControlViewCondition = 18
+    let create_req: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
+        std::mem::transmute(*(*uia).vtable.add(20));
+    let get_ctrl_cond: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
+        std::mem::transmute(*(*uia).vtable.add(18));
+
+    let mut req: *mut ComObj = null_mut();
+    if create_req(uia, &mut req) < 0 || req.is_null() {
+        return None;
+    }
+
+    // IUIAutomationCacheRequest vtable (Windows SDK UIAutomationClient.h):
+    // 3: AddProperty, 7: put_TreeScope, 9: put_TreeFilter, 11: put_AutomationElementMode
+    let add_prop: extern "system" fn(*mut ComObj, i32) -> HRESULT =
+        std::mem::transmute(*(*req).vtable.add(3));
+    let put_scope: extern "system" fn(*mut ComObj, i32) -> HRESULT =
+        std::mem::transmute(*(*req).vtable.add(7));
+    let put_filter: extern "system" fn(*mut ComObj, *mut ComObj) -> HRESULT =
+        std::mem::transmute(*(*req).vtable.add(9));
+    let put_mode: extern "system" fn(*mut ComObj, i32) -> HRESULT =
+        std::mem::transmute(*(*req).vtable.add(11));
+
+    let mut ok = add_prop(req, UIA_CONTROL_TYPE_PROPERTY_ID) >= 0
+        && add_prop(req, UIA_BOUNDING_RECTANGLE_PROPERTY_ID) >= 0
+        && put_scope(req, TREE_SCOPE_SUBTREE) >= 0
+        && put_mode(
+            req,
+            if full_element_mode {
+                AUTOMATION_ELEMENT_MODE_FULL
+            } else {
+                AUTOMATION_ELEMENT_MODE_NONE
+            },
+        ) >= 0;
+
+    if ok && include_name {
+        ok = add_prop(req, UIA_NAME_PROPERTY_ID) >= 0;
+    }
+
+    if ok {
+        let mut cond: *mut ComObj = null_mut();
+        if get_ctrl_cond(uia, &mut cond) >= 0 && !cond.is_null() {
+            if put_filter(req, cond) < 0 {
+                ok = false;
+            }
+            com_release(cond);
+        }
+    }
+
+    if ok {
+        Some(req)
+    } else {
+        com_release(req);
+        None
+    }
+}
+
+/// Thread-local COM `IUIAutomation` session with pre-built `IUIAutomationCacheRequest` instances.
+/// Amortizes `CoCreateInstance` + COM proxy setup across repeated `state` / `bench` / `mcp` calls.
+struct UiaSession {
+    uia: *mut ComObj,
+    walk_cache_req: *mut ComObj,
+    invoke_cache_req: *mut ComObj,
+    _co_guard: CoInitGuard,
+}
+
+impl Drop for UiaSession {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.invoke_cache_req.is_null() {
+                com_release(self.invoke_cache_req);
+            }
+            if !self.walk_cache_req.is_null() {
+                com_release(self.walk_cache_req);
+            }
+            if !self.uia.is_null() {
+                com_release(self.uia);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static UIA_SESSION: std::cell::RefCell<Option<UiaSession>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_uia_session<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(*mut ComObj, *mut ComObj, *mut ComObj) -> Result<T, String>,
+{
+    UIA_SESSION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            unsafe {
+                let co_guard = CoInitGuard::init_mta();
+                let uia = create_uia_instance()?;
+                let walk_cache_req =
+                    build_uia_cache_request(uia, true, false).unwrap_or(null_mut());
+                let invoke_cache_req =
+                    build_uia_cache_request(uia, false, true).unwrap_or(null_mut());
+                *guard = Some(UiaSession {
+                    uia,
+                    walk_cache_req,
+                    invoke_cache_req,
+                    _co_guard: co_guard,
+                });
+            }
+        }
+        let s = guard.as_ref().unwrap();
+        f(s.uia, s.walk_cache_req, s.invoke_cache_req)
+    })
+}
+
+/// Pops cached children of `elem` into `out`, capped by `limit` (pure in-process memory read).
+unsafe fn collect_cached_children(elem: *mut ComObj, limit: usize, out: &mut Vec<*mut ComObj>) {
+    if limit == 0 {
+        return;
+    }
+    // IUIAutomationElement::GetCachedChildren = 19
+    let get_cached_children: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
+        std::mem::transmute(*(*elem).vtable.add(19));
+    let mut arr: *mut ComObj = null_mut();
+    if get_cached_children(elem, &mut arr) < 0 || arr.is_null() {
+        return;
+    }
+    // IUIAutomationElementArray: get_Length = 3, GetElement = 4
+    let get_len: extern "system" fn(*mut ComObj, *mut i32) -> HRESULT =
+        std::mem::transmute(*(*arr).vtable.add(3));
+    let get_elem: extern "system" fn(*mut ComObj, i32, *mut *mut ComObj) -> HRESULT =
+        std::mem::transmute(*(*arr).vtable.add(4));
+    let mut len: i32 = 0;
+    if get_len(arr, &mut len) >= 0 && len > 0 {
+        let count = (len as usize).min(limit);
+        out.reserve(count);
+        for idx in 0..count {
+            let mut child: *mut ComObj = null_mut();
+            if get_elem(arr, idx as i32, &mut child) >= 0 && !child.is_null() {
+                out.push(child);
+            }
+        }
+    }
+    com_release(arr);
 }
 
 unsafe fn bstr_to_string(bstr: BSTR) -> String {
@@ -771,63 +966,53 @@ fn control_type_name(ct: i32) -> &'static str {
 // UiaSnapshot is re-exported from crate::backend::UiaSnapshot.
 
 pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<UiaSnapshot, String> {
-    unsafe {
-        // COINIT_MULTITHREADED = 0x0
-        let _co_guard = CoInitGuard::init_mta();
-        let mut uia_ptr: *mut c_void = null_mut();
-        let hr = CoCreateInstance(
-            &CLSID_CUIAUTOMATION,
-            null_mut(),
-            1 | 4, // CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER
-            &IID_IUIAUTOMATION,
-            &mut uia_ptr,
-        );
-        if hr < 0 || uia_ptr.is_null() {
-            return Err(format!(
-                "CoCreateInstance(IUIAutomation) failed: 0x{:08X}",
-                hr as u32
-            ));
-        }
-        let uia = uia_ptr as *mut ComObj;
-
-        // IUIAutomation::ElementFromHandle is vtable index 6
-        let elem_from_hwnd: extern "system" fn(*mut ComObj, HWND, *mut *mut ComObj) -> HRESULT =
-            std::mem::transmute(*(*uia).vtable.add(6));
-        let mut root_elem: *mut ComObj = null_mut();
-        let hr_root = elem_from_hwnd(uia, hwnd, &mut root_elem);
-        if hr_root < 0 || root_elem.is_null() {
-            com_release(uia);
-            return Err(format!(
-                "ElementFromHandle failed: 0x{:08X}",
-                hr_root as u32
-            ));
+    with_uia_session(|uia, walk_cache_req, _| unsafe {
+        // Try batched CacheRequest (single cross-process COM round-trip for the entire subtree).
+        let mut cached_root: *mut ComObj = null_mut();
+        if !walk_cache_req.is_null() {
+            // IUIAutomation::ElementFromHandleBuildCache = 10
+            let elem_from_hwnd_cache: extern "system" fn(
+                *mut ComObj,
+                HWND,
+                *mut ComObj,
+                *mut *mut ComObj,
+            ) -> HRESULT = std::mem::transmute(*(*uia).vtable.add(10));
+            let hr_cached = elem_from_hwnd_cache(uia, hwnd, walk_cache_req, &mut cached_root);
+            if hr_cached < 0 && !cached_root.is_null() {
+                com_release(cached_root);
+                cached_root = null_mut();
+            }
         }
 
-        // IUIAutomation::get_ControlViewWalker is vtable index 14
-        let get_walker: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
-            std::mem::transmute(*(*uia).vtable.add(14));
-        let mut walker: *mut ComObj = null_mut();
-        let hr_w = get_walker(uia, &mut walker);
-        if hr_w < 0 || walker.is_null() {
-            com_release(root_elem);
-            com_release(uia);
-            return Err(format!(
-                "get_ControlViewWalker failed: 0x{:08X}",
-                hr_w as u32
-            ));
-        }
-
-        // IUIAutomationTreeWalker: GetFirstChildElement = 4, GetNextSiblingElement = 6
-        let get_first_child: extern "system" fn(
-            *mut ComObj,
-            *mut ComObj,
-            *mut *mut ComObj,
-        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
-        let get_next_sibling: extern "system" fn(
-            *mut ComObj,
-            *mut ComObj,
-            *mut *mut ComObj,
-        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
+        let (root_elem, walker, use_cache) = if !cached_root.is_null() {
+            (cached_root, null_mut(), true)
+        } else {
+            // Fallback: uncached ElementFromHandle + ControlViewWalker
+            // IUIAutomation::ElementFromHandle = 6
+            let elem_from_hwnd: extern "system" fn(*mut ComObj, HWND, *mut *mut ComObj) -> HRESULT =
+                std::mem::transmute(*(*uia).vtable.add(6));
+            let mut root_elem: *mut ComObj = null_mut();
+            let hr_root = elem_from_hwnd(uia, hwnd, &mut root_elem);
+            if hr_root < 0 || root_elem.is_null() {
+                return Err(format!(
+                    "ElementFromHandle failed: 0x{:08X}",
+                    hr_root as u32
+                ));
+            }
+            // IUIAutomation::get_ControlViewWalker = 14
+            let get_walker: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
+                std::mem::transmute(*(*uia).vtable.add(14));
+            let mut walker: *mut ComObj = null_mut();
+            let hr_w = get_walker(uia, &mut walker);
+            if hr_w < 0 || walker.is_null() {
+                com_release(root_elem);
+                return Err(format!(
+                    "get_ControlViewWalker failed: 0x{:08X}",
+                    hr_w as u32
+                ));
+            }
+            (root_elem, walker, false)
+        };
 
         let win_w = (win_rect.right - win_rect.left).max(1) as f64;
         let win_h = (win_rect.bottom - win_rect.top).max(1) as f64;
@@ -841,6 +1026,7 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
 
         let mut visited = 0usize;
         let mut elem_seq = 0usize;
+        let mut children_buf: Vec<*mut ComObj> = Vec::with_capacity(32);
 
         while let Some((elem, depth, parent_in_doc)) = queue.pop_front() {
             visited += 1;
@@ -850,16 +1036,19 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             }
 
             // IUIAutomationElement vtable indices (Windows SDK UIAutomationClient.h):
-            // 21: get_CurrentControlType(*mut i32)
-            // 23: get_CurrentName(*mut BSTR)
-            // 28: get_CurrentIsEnabled(*mut BOOL)
-            // 43: get_CurrentBoundingRectangle(*mut RECT)
+            // Current: 21=ControlType, 23=Name, 43=BoundingRectangle
+            // Cached:  53=ControlType, 55=Name, 75=BoundingRectangle
+            let (ct_idx, name_idx, rect_idx) = if use_cache {
+                (53usize, 55usize, 75usize)
+            } else {
+                (21usize, 23usize, 43usize)
+            };
             let get_ct: extern "system" fn(*mut ComObj, *mut i32) -> HRESULT =
-                std::mem::transmute(*(*elem).vtable.add(21));
+                std::mem::transmute(*(*elem).vtable.add(ct_idx));
             let get_name: extern "system" fn(*mut ComObj, *mut BSTR) -> HRESULT =
-                std::mem::transmute(*(*elem).vtable.add(23));
+                std::mem::transmute(*(*elem).vtable.add(name_idx));
             let get_rect: extern "system" fn(*mut ComObj, *mut RECT) -> HRESULT =
-                std::mem::transmute(*(*elem).vtable.add(43));
+                std::mem::transmute(*(*elem).vtable.add(rect_idx));
 
             let mut ct: i32 = 0;
             let _ = get_ct(elem, &mut ct);
@@ -925,31 +1114,44 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             }
 
             if depth < 24 && visited + queue.len() < max_nodes {
-                let mut child: *mut ComObj = null_mut();
-                if get_first_child(walker, elem, &mut child) >= 0 && !child.is_null() {
-                    let mut children: Vec<*mut ComObj> = Vec::new();
-                    let mut cur = child;
-                    let mut sib_count = 0usize;
-                    while !cur.is_null()
-                        && sib_count < 120
-                        && visited + queue.len() + children.len() < max_nodes
-                    {
-                        let mut next: *mut ComObj = null_mut();
-                        let _ = get_next_sibling(walker, cur, &mut next);
-                        children.push(cur);
-                        cur = next;
-                        sib_count += 1;
+                let budget = (max_nodes - visited - queue.len()).min(120);
+                children_buf.clear();
+                if use_cache {
+                    collect_cached_children(elem, budget, &mut children_buf);
+                } else {
+                    // IUIAutomationTreeWalker: GetFirstChildElement = 4, GetNextSiblingElement = 6
+                    let get_first_child: extern "system" fn(
+                        *mut ComObj,
+                        *mut ComObj,
+                        *mut *mut ComObj,
+                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
+                    let get_next_sibling: extern "system" fn(
+                        *mut ComObj,
+                        *mut ComObj,
+                        *mut *mut ComObj,
+                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
+                    let mut child: *mut ComObj = null_mut();
+                    if get_first_child(walker, elem, &mut child) >= 0 && !child.is_null() {
+                        let mut cur = child;
+                        while !cur.is_null() && children_buf.len() < budget {
+                            let mut next: *mut ComObj = null_mut();
+                            let _ = get_next_sibling(walker, cur, &mut next);
+                            children_buf.push(cur);
+                            cur = next;
+                        }
+                        if !cur.is_null() {
+                            com_release(cur);
+                        }
                     }
-                    if !cur.is_null() {
-                        com_release(cur);
-                    }
+                }
+                if !children_buf.is_empty() {
                     // Prioritize Document (web DOM) subtrees ahead of browser toolbar chrome
                     if in_doc {
-                        for c in children.into_iter().rev() {
+                        for c in children_buf.drain(..).rev() {
                             queue.push_front((c, depth + 1, true));
                         }
                     } else {
-                        for c in children {
+                        for c in children_buf.drain(..) {
                             queue.push_back((c, depth + 1, false));
                         }
                     }
@@ -961,8 +1163,9 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
         while let Some((rem, _, _)) = queue.pop_front() {
             com_release(rem);
         }
-        com_release(walker);
-        com_release(uia);
+        if !walker.is_null() {
+            com_release(walker);
+        }
 
         let mut lines: Vec<String> = Vec::with_capacity(doc_lines.len().min(220) + 25);
         if !doc_lines.is_empty() {
@@ -993,7 +1196,7 @@ pub fn walk_uia_tree(hwnd: HWND, win_rect: RECT, max_nodes: usize) -> Result<Uia
             element_screen_pts: screen_pts,
             node_count: visited,
         })
-    }
+    })
 }
 
 // =========================================================================
@@ -1041,46 +1244,43 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
     let packed = (((px as i64) as u32) as u64) | ((((py as i64) as u32) as u64) << 32);
     LAST_UIA_CLICK.store(packed, std::sync::atomic::Ordering::Relaxed);
 
-    unsafe {
-        let _co_guard = CoInitGuard::init_mta();
-        let mut uia_ptr: *mut c_void = null_mut();
-        let hr = CoCreateInstance(
-            &CLSID_CUIAUTOMATION,
-            null_mut(),
-            1 | 4,
-            &IID_IUIAUTOMATION,
-            &mut uia_ptr,
-        );
-        if hr < 0 || uia_ptr.is_null() {
-            return Err("CoCreateInstance failed".to_string());
-        }
-        let uia = uia_ptr as *mut ComObj;
-        let elem_from_hwnd: extern "system" fn(*mut ComObj, HWND, *mut *mut ComObj) -> HRESULT =
-            std::mem::transmute(*(*uia).vtable.add(6));
+    with_uia_session(|uia, _, invoke_cache_req| unsafe {
         let get_walker: extern "system" fn(*mut ComObj, *mut *mut ComObj) -> HRESULT =
             std::mem::transmute(*(*uia).vtable.add(14));
 
-        let mut root_elem: *mut ComObj = null_mut();
-        if elem_from_hwnd(uia, hwnd, &mut root_elem) < 0 || root_elem.is_null() {
-            com_release(uia);
-            return Err("ElementFromHandle failed".to_string());
+        // Try batched CacheRequest (Full mode so matched element still supports SetFocus/Patterns)
+        let mut cached_root: *mut ComObj = null_mut();
+        if !invoke_cache_req.is_null() {
+            let elem_from_hwnd_cache: extern "system" fn(
+                *mut ComObj,
+                HWND,
+                *mut ComObj,
+                *mut *mut ComObj,
+            ) -> HRESULT = std::mem::transmute(*(*uia).vtable.add(10));
+            let hr_cached = elem_from_hwnd_cache(uia, hwnd, invoke_cache_req, &mut cached_root);
+            if hr_cached < 0 && !cached_root.is_null() {
+                com_release(cached_root);
+                cached_root = null_mut();
+            }
         }
+
+        let (root_elem, use_cache) = if !cached_root.is_null() {
+            (cached_root, true)
+        } else {
+            let elem_from_hwnd: extern "system" fn(*mut ComObj, HWND, *mut *mut ComObj) -> HRESULT =
+                std::mem::transmute(*(*uia).vtable.add(6));
+            let mut root_elem: *mut ComObj = null_mut();
+            if elem_from_hwnd(uia, hwnd, &mut root_elem) < 0 || root_elem.is_null() {
+                return Err("ElementFromHandle failed".to_string());
+            }
+            (root_elem, false)
+        };
+
         let mut walker: *mut ComObj = null_mut();
         if get_walker(uia, &mut walker) < 0 || walker.is_null() {
             com_release(root_elem);
-            com_release(uia);
             return Err("get_ControlViewWalker failed".to_string());
         }
-        let get_first_child: extern "system" fn(
-            *mut ComObj,
-            *mut ComObj,
-            *mut *mut ComObj,
-        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
-        let get_next_sibling: extern "system" fn(
-            *mut ComObj,
-            *mut ComObj,
-            *mut *mut ComObj,
-        ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
 
         let mut best_inter: (*mut ComObj, i64, i32) = (null_mut(), i64::MAX, 0);
         let mut best_any: (*mut ComObj, i64, i32) = (null_mut(), i64::MAX, 0);
@@ -1088,6 +1288,7 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
         queue.push_back((root_elem, 0, false));
         let mut visited = 0usize;
         let max_nodes = 1600usize;
+        let mut children_buf: Vec<*mut ComObj> = Vec::with_capacity(32);
 
         while let Some((elem, depth, parent_in_doc)) = queue.pop_front() {
             visited += 1;
@@ -1095,10 +1296,15 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
                 com_release(elem);
                 break;
             }
+            let (ct_idx, rect_idx) = if use_cache {
+                (53usize, 75usize)
+            } else {
+                (21usize, 43usize)
+            };
             let get_ct: extern "system" fn(*mut ComObj, *mut i32) -> HRESULT =
-                std::mem::transmute(*(*elem).vtable.add(21));
+                std::mem::transmute(*(*elem).vtable.add(ct_idx));
             let get_rect: extern "system" fn(*mut ComObj, *mut RECT) -> HRESULT =
-                std::mem::transmute(*(*elem).vtable.add(43));
+                std::mem::transmute(*(*elem).vtable.add(rect_idx));
             let mut ct: i32 = 0;
             let _ = get_ct(elem, &mut ct);
             let mut r = RECT::default();
@@ -1134,30 +1340,42 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
             }
 
             if depth < 24 && visited + queue.len() < max_nodes {
-                let mut child: *mut ComObj = null_mut();
-                if get_first_child(walker, elem, &mut child) >= 0 && !child.is_null() {
-                    let mut children: Vec<*mut ComObj> = Vec::new();
-                    let mut cur = child;
-                    let mut sib_count = 0usize;
-                    while !cur.is_null()
-                        && sib_count < 120
-                        && visited + queue.len() + children.len() < max_nodes
-                    {
-                        let mut next: *mut ComObj = null_mut();
-                        let _ = get_next_sibling(walker, cur, &mut next);
-                        children.push(cur);
-                        cur = next;
-                        sib_count += 1;
+                let budget = (max_nodes - visited - queue.len()).min(120);
+                children_buf.clear();
+                if use_cache {
+                    collect_cached_children(elem, budget, &mut children_buf);
+                } else {
+                    let get_first_child: extern "system" fn(
+                        *mut ComObj,
+                        *mut ComObj,
+                        *mut *mut ComObj,
+                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(4));
+                    let get_next_sibling: extern "system" fn(
+                        *mut ComObj,
+                        *mut ComObj,
+                        *mut *mut ComObj,
+                    ) -> HRESULT = std::mem::transmute(*(*walker).vtable.add(6));
+                    let mut child: *mut ComObj = null_mut();
+                    if get_first_child(walker, elem, &mut child) >= 0 && !child.is_null() {
+                        let mut cur = child;
+                        while !cur.is_null() && children_buf.len() < budget {
+                            let mut next: *mut ComObj = null_mut();
+                            let _ = get_next_sibling(walker, cur, &mut next);
+                            children_buf.push(cur);
+                            cur = next;
+                        }
+                        if !cur.is_null() {
+                            com_release(cur);
+                        }
                     }
-                    if !cur.is_null() {
-                        com_release(cur);
-                    }
+                }
+                if !children_buf.is_empty() {
                     if in_doc {
-                        for c in children.into_iter().rev() {
+                        for c in children_buf.drain(..).rev() {
                             queue.push_front((c, depth + 1, true));
                         }
                     } else {
-                        for c in children {
+                        for c in children_buf.drain(..) {
                             queue.push_back((c, depth + 1, false));
                         }
                     }
@@ -1228,13 +1446,12 @@ pub fn uia_invoke_in_hwnd(hwnd: HWND, px: i32, py: i32) -> Result<(), String> {
         }
 
         com_release(walker);
-        com_release(uia);
         if succeeded {
             Ok(())
         } else {
             Err("uia_invoke_in_hwnd found no invocable element".to_string())
         }
-    }
+    })
 }
 
 /// Attempts native COM IUIAutomation::ElementFromPoint -> walk up to 3 parent levels ->
@@ -1834,4 +2051,39 @@ pub fn press_key_combo(hwnd: HWND, modifiers: &[String], key: &str) -> Result<()
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_uia_cache_request_constants_and_control_types() {
+        assert_eq!(UIA_BOUNDING_RECTANGLE_PROPERTY_ID, 30001);
+        assert_eq!(UIA_CONTROL_TYPE_PROPERTY_ID, 30003);
+        assert_eq!(UIA_NAME_PROPERTY_ID, 30005);
+        assert_eq!(TREE_SCOPE_SUBTREE, 0x7);
+        assert_eq!(AUTOMATION_ELEMENT_MODE_NONE, 0);
+        assert_eq!(AUTOMATION_ELEMENT_MODE_FULL, 1);
+        assert_eq!(control_type_name(50000), "Button");
+        assert_eq!(control_type_name(50030), "Document");
+        assert_eq!(control_type_name(99999), "Control");
+    }
+
+    #[test]
+    fn test_uia_session_reuses_com_and_cache_requests() {
+        let first = with_uia_session(|uia, walk_req, invoke_req| {
+            Ok((uia as usize, walk_req as usize, invoke_req as usize))
+        })
+        .expect("UIA COM session should initialize on Windows");
+        assert_ne!(first.0, 0);
+        assert_ne!(first.1, 0);
+        assert_ne!(first.2, 0);
+
+        let second = with_uia_session(|uia, walk_req, invoke_req| {
+            Ok((uia as usize, walk_req as usize, invoke_req as usize))
+        })
+        .expect("UIA COM session should stay reusable");
+        assert_eq!(first, second);
+    }
 }
