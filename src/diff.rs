@@ -1,4 +1,5 @@
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
@@ -6,6 +7,48 @@ pub struct PruneStats {
     pub raw_chars: usize,
     pub pruned_chars: usize,
     pub saved_pct: i32,
+    pub raw_tokens_est: usize,
+    pub pruned_tokens_est: usize,
+}
+
+/// Zero-dependency approximate token counter (~4 ASCII bytes/tok, ~1.5 non-ASCII chars/tok).
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii_bytes = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let ascii_toks = ascii_bytes.div_ceil(4);
+    let non_ascii_toks = (non_ascii_chars * 2).div_ceil(3);
+    (ascii_toks + non_ascii_toks).max(1)
+}
+
+/// Strips zero-width format characters and collapses internal whitespace runs to single spaces.
+fn normalize_line_tokens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 const KEEP_ROLES: &[&str] = &[
@@ -44,6 +87,7 @@ fn contains_keep_role(low: &str) -> bool {
 
 pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
     let raw_chars = raw.len();
+    let raw_tokens_est = estimate_tokens(raw);
     if raw.is_empty() {
         return (
             String::new(),
@@ -51,6 +95,8 @@ pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
                 raw_chars: 0,
                 pruned_chars: 0,
                 saved_pct: 0,
+                raw_tokens_est: 0,
+                pruned_tokens_est: 0,
             },
         );
     }
@@ -59,7 +105,7 @@ pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
     let mut prev_line = String::new();
 
     for line in raw.lines() {
-        let trimmed = line.trim();
+        let trimmed = normalize_line_tokens(line);
         if trimmed.is_empty() {
             continue;
         }
@@ -112,12 +158,58 @@ pub fn prune_uia_tree(raw: &str, max_chars: usize) -> (String, PruneStats) {
     } else {
         0
     };
+    let pruned_tokens_est = estimate_tokens(&out);
     let stats = PruneStats {
         raw_chars,
         pruned_chars: out.len(),
         saved_pct,
+        raw_tokens_est,
+        pruned_tokens_est,
     };
     (out, stats)
+}
+
+/// Compresses recent turn history JSON records into a compact single-line telegraph summary
+/// (cuts ~65-75% tokens compared to dumping raw JSON history every turn).
+pub fn format_compact_history(history: &[Value], max_turns: usize) -> String {
+    if history.is_empty() || max_turns == 0 {
+        return "none".to_string();
+    }
+    let start = history.len().saturating_sub(max_turns);
+    let mut parts: Vec<String> = Vec::with_capacity(history.len() - start);
+    for rec in &history[start..] {
+        let turn = rec.get("turn").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut step_strs: Vec<String> = Vec::new();
+        if let Some(results) = rec.get("results").and_then(|v| v.as_array()) {
+            for r in results {
+                let tool = r.get("tool").and_then(|v| v.as_str()).unwrap_or("step");
+                let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                if ok {
+                    step_strs.push(format!("{tool}:ok"));
+                } else {
+                    let err = r
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("err")
+                        .chars()
+                        .take(32)
+                        .collect::<String>();
+                    step_strs.push(format!("{tool}:err({err})"));
+                }
+            }
+        }
+        if step_strs.is_empty() {
+            if let Some(thought) = rec.get("thought").and_then(|v| v.as_str()) {
+                let short: String = thought.chars().take(40).collect();
+                parts.push(format!("T{turn}:{short}"));
+            } else {
+                parts.push(format!("T{turn}:noop"));
+            }
+        } else {
+            parts.push(format!("T{turn}:{}", step_strs.join(",")));
+        }
+    }
+    parts.join(" | ")
 }
 
 /// Fast line-multiset incremental UIA diff: returns (payload, changed_ratio, used_diff).

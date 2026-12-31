@@ -20,7 +20,9 @@
     "diff_mode": true,
     "diff_unchanged_threshold": 0.55,
     "enable_action_batching": true,
-    "max_batch_steps": 6
+    "max_batch_steps": 6,
+    "cache_prompt": true,
+    "compact_history_turns": 5
   },
   "include_screenshot": true,
   "system_prompt_file": "prompts/system_prompt.md",

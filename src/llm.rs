@@ -243,22 +243,27 @@ pub fn check_llm_models(cfg: &CuaConfig, target_model: &str) -> Result<(usize, b
     Ok((arr.len(), found))
 }
 
-pub fn call_llm_vision(
+/// Builds a KV-prefix-cache-friendly OpenAI-compatible chat completion payload.
+///
+/// The invariant `system_prompt` and optional `static_prefix` (e.g., `Goal` + `Target app`)
+/// are always placed before per-turn dynamic state and screenshots so local/remote prefix caches
+/// (`llama-server`, `vllm`, `sglang`, OpenAI) reuse the prefix KV blocks across turns.
+pub fn build_chat_payload(
     cfg: &CuaConfig,
     model: &str,
     system_prompt: &str,
-    user_text: &str,
+    static_prefix: Option<&str>,
+    dynamic_user_text: &str,
     png_bytes: Option<&[u8]>,
-) -> Result<(Value, String, u64), String> {
-    let (host, port, prefix) = parse_host_port_prefix(&cfg.api_base_url, cfg.allow_insecure_http)?;
-    let api_key = resolve_api_key(cfg);
-    let key_opt = if api_key.is_empty() {
-        None
-    } else {
-        Some(api_key.as_str())
-    };
-
-    let mut user_content = vec![json!({"type": "text", "text": user_text})];
+) -> Value {
+    let mut user_content: Vec<Value> = Vec::with_capacity(3);
+    if let Some(prefix) = static_prefix {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() {
+            user_content.push(json!({"type": "text", "text": trimmed}));
+        }
+    }
+    user_content.push(json!({"type": "text", "text": dynamic_user_text}));
     if let Some(png) = png_bytes {
         if cfg.include_screenshot && !png.is_empty() {
             let data_url = base64_encode_with_prefix("data:image/png;base64,", png);
@@ -269,7 +274,7 @@ pub fn call_llm_vision(
         }
     }
 
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "temperature": cfg.temperature,
         "max_tokens": cfg.max_tokens,
@@ -278,6 +283,48 @@ pub fn call_llm_vision(
             {"role": "user", "content": user_content}
         ]
     });
+    if cfg.efficiency.cache_prompt {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("cache_prompt".to_string(), Value::Bool(true));
+        }
+    }
+    payload
+}
+
+pub fn call_llm_vision(
+    cfg: &CuaConfig,
+    model: &str,
+    system_prompt: &str,
+    user_text: &str,
+    png_bytes: Option<&[u8]>,
+) -> Result<(Value, String, u64), String> {
+    call_llm_vision_cached(cfg, model, system_prompt, None, user_text, png_bytes)
+}
+
+pub fn call_llm_vision_cached(
+    cfg: &CuaConfig,
+    model: &str,
+    system_prompt: &str,
+    static_prefix: Option<&str>,
+    dynamic_user_text: &str,
+    png_bytes: Option<&[u8]>,
+) -> Result<(Value, String, u64), String> {
+    let (host, port, prefix) = parse_host_port_prefix(&cfg.api_base_url, cfg.allow_insecure_http)?;
+    let api_key = resolve_api_key(cfg);
+    let key_opt = if api_key.is_empty() {
+        None
+    } else {
+        Some(api_key.as_str())
+    };
+
+    let payload = build_chat_payload(
+        cfg,
+        model,
+        system_prompt,
+        static_prefix,
+        dynamic_user_text,
+        png_bytes,
+    );
     let payload_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
 
     let t0 = Instant::now();

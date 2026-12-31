@@ -26,8 +26,10 @@ mod win_main {
     use cua_w::config::{
         check_app_safety, check_step_safety, load_config, project_root, redact_text, CuaConfig,
     };
-    use cua_w::diff::{self, compute_uia_diff, prune_uia_tree};
-    use cua_w::llm::{call_llm_vision, check_llm_models};
+    use cua_w::diff::{
+        self, compute_uia_diff, estimate_tokens, format_compact_history, prune_uia_tree,
+    };
+    use cua_w::llm::{call_llm_vision_cached, check_llm_models};
     use cua_w::win32;
     use cua_w::{truncate_utf8, validate_norm_coords};
     use serde_json::{json, Value};
@@ -172,10 +174,14 @@ mod win_main {
             } else {
                 let mut st_str = clean_raw.clone();
                 truncate_utf8(&mut st_str, max_chars);
+                let raw_toks = estimate_tokens(&clean_raw);
+                let pruned_toks = estimate_tokens(&st_str);
                 let st = diff::PruneStats {
                     raw_chars: clean_raw.len(),
                     pruned_chars: st_str.len(),
                     saved_pct: 0,
+                    raw_tokens_est: raw_toks,
+                    pruned_tokens_est: pruned_toks,
                 };
                 (st_str, st)
             };
@@ -286,6 +292,10 @@ mod win_main {
             }
         };
 
+        let static_prefix = format!("Goal: {}\nTarget app: {}", opts.goal, app);
+        let kv_prefix_tokens_est =
+            estimate_tokens(&system_prompt) + estimate_tokens(&static_prefix);
+
         let mut history: Vec<Value> = Vec::new();
         let mut prev_pruned_ui = String::new();
         let mut last_action_ts = Instant::now();
@@ -293,6 +303,7 @@ mod win_main {
         let mut total_actions = 0usize;
         let mut images_sent = 0usize;
         let mut images_skipped = 0usize;
+        let mut prompt_tokens_est_total = 0usize;
         let mut final_status = "max_steps_reached".to_string();
         let mut final_summary = format!("Reached max_steps={max_steps} without completion.");
 
@@ -350,12 +361,16 @@ mod win_main {
                 let mut s = raw_ui.clone();
                 truncate_utf8(&mut s, cfg.efficiency.ui_tree_max_chars);
                 let pruned_len = s.len();
+                let raw_toks = estimate_tokens(&raw_ui);
+                let pruned_toks = estimate_tokens(&s);
                 (
                     s,
                     diff::PruneStats {
                         raw_chars: raw_ui.len(),
                         pruned_chars: pruned_len,
                         saved_pct: 0,
+                        raw_tokens_est: raw_toks,
+                        pruned_tokens_est: pruned_toks,
                     },
                 )
             };
@@ -408,26 +423,27 @@ mod win_main {
             } else {
                 0
             };
-            let recent_hist: Vec<&Value> = history.iter().rev().take(5).rev().collect();
-            let user_msg = format!(
-            "Goal: {}\nTarget app: {} | Active window: \"{}\"\nTurn: {}/{} | elapsed_ms={} | ui_changed_ratio={} | image_attached={}\nRecent history: {}\n\nUI Tree ({}):\n{}",
-            opts.goal,
-            app,
-            active_win.title,
-            turn,
-            max_steps,
-            elapsed_ms,
-            changed_ratio,
-            png_opt.is_some(),
-            serde_json::to_string(&recent_hist).unwrap_or_default(),
-            if used_diff { "diff" } else { "pruned" },
-            ui_payload
-        );
+            let compact_hist =
+                format_compact_history(&history, cfg.efficiency.compact_history_turns);
+            let dynamic_msg = format!(
+                "Win: \"{}\" | T{turn}/{max_steps} dt={elapsed_ms}ms chg={changed_ratio} img={}\nHist: {compact_hist}\nUI({}):\n{ui_payload}",
+                active_win.title,
+                if png_opt.is_some() { 1 } else { 0 },
+                if used_diff { "diff" } else { "pruned" },
+            );
+            prompt_tokens_est_total += kv_prefix_tokens_est + estimate_tokens(&dynamic_msg);
 
             let mut decision_opt: Option<(Value, String, u64)> = None;
             let mut last_err = String::new();
             for cand in &models_to_try {
-                match call_llm_vision(cfg, cand, &system_prompt, &user_msg, png_opt.as_deref()) {
+                match call_llm_vision_cached(
+                    cfg,
+                    cand,
+                    &system_prompt,
+                    Some(&static_prefix),
+                    &dynamic_msg,
+                    png_opt.as_deref(),
+                ) {
                     Ok((dec, _, ms)) => {
                         decision_opt = Some((dec, cand.clone(), ms));
                         break;
@@ -563,6 +579,8 @@ mod win_main {
             "actions_executed": total_actions,
             "images_sent": images_sent,
             "images_skipped": images_skipped,
+            "kv_prefix_tokens_est": kv_prefix_tokens_est,
+            "prompt_tokens_est_total": prompt_tokens_est_total,
             "summary": final_summary,
             "trace_path": trace_path.to_string_lossy()
         });

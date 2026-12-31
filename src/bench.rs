@@ -1,6 +1,6 @@
 use crate::backend::DesktopBackend;
 use crate::config::{redact_text, CuaConfig};
-use crate::diff::prune_uia_tree;
+use crate::diff::{estimate_tokens, prune_uia_tree};
 use crate::truncate_utf8;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -104,6 +104,7 @@ pub fn run_bench_with_backend<B: DesktopBackend>(
     let mut last_png_bytes = 0usize;
     let mut last_uia_nodes = 0usize;
     let mut last_pruned_chars = 0usize;
+    let mut last_pruned_tokens_est = 0usize;
 
     let total_iters = opts.warmup + opts.runs;
     for iter in 0..total_iters {
@@ -133,13 +134,14 @@ pub fn run_bench_with_backend<B: DesktopBackend>(
 
         let t_prune = Instant::now();
         let clean = redact_text(&uia.tree_text);
-        let pruned_len = if !opts.raw_tree && cfg.efficiency.prune_uia_tree {
-            let (p, _) = prune_uia_tree(&clean, max_chars);
-            p.len()
+        let (pruned_len, pruned_toks) = if !opts.raw_tree && cfg.efficiency.prune_uia_tree {
+            let (p, stats) = prune_uia_tree(&clean, max_chars);
+            (p.len(), stats.pruned_tokens_est)
         } else {
             let mut s = clean;
             truncate_utf8(&mut s, max_chars);
-            s.len()
+            let toks = estimate_tokens(&s);
+            (s.len(), toks)
         };
         let d_prune = t_prune.elapsed().as_secs_f64() * 1000.0;
         let d_total = t_obs.elapsed().as_secs_f64() * 1000.0;
@@ -148,6 +150,7 @@ pub fn run_bench_with_backend<B: DesktopBackend>(
         last_png_bytes = png.len();
         last_uia_nodes = uia.node_count;
         last_pruned_chars = pruned_len;
+        last_pruned_tokens_est = pruned_toks;
 
         if iter >= opts.warmup {
             enum_ms.push(d_enum);
@@ -170,6 +173,7 @@ pub fn run_bench_with_backend<B: DesktopBackend>(
         "last_png_bytes": last_png_bytes,
         "last_uia_nodes": last_uia_nodes,
         "last_pruned_chars": last_pruned_chars,
+        "last_pruned_tokens_est": last_pruned_tokens_est,
         "stats": {
             "window_enum_ms": LatencyStats::from_samples(&enum_ms),
             "capture_png_ms": LatencyStats::from_samples(&cap_ms),

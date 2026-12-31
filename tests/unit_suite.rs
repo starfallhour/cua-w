@@ -3,8 +3,8 @@ use cua_w::bench::{percentile_sorted, run_bench_with_backend, BenchOpts, Latency
 use cua_w::config::{
     check_app_safety, check_step_safety, load_config, normalize_hotkey, redact_text, CuaConfig,
 };
-use cua_w::diff::{compute_uia_diff, prune_uia_tree};
-use cua_w::llm::{decode_chunked, extract_json_object, parse_host_port_prefix};
+use cua_w::diff::{compute_uia_diff, estimate_tokens, format_compact_history, prune_uia_tree};
+use cua_w::llm::{build_chat_payload, decode_chunked, extract_json_object, parse_host_port_prefix};
 use cua_w::png_enc::{base64_encode, encode_bgra_to_png};
 use cua_w::{truncate_utf8, validate_norm_coords};
 use serde_json::json;
@@ -605,4 +605,116 @@ fn test_bench_reports_parallel_observe_flag() {
     };
     let out = run_bench_with_backend(&backend, &cfg, &opts).unwrap();
     assert_eq!(out["parallel_observe"], true);
+    assert!(out["last_pruned_tokens_est"].as_u64().unwrap() > 0);
+}
+
+// ---------- v0.1.5 KV cache & token slimming (8) ----------
+
+#[test]
+fn test_estimate_tokens_ascii_and_cjk() {
+    assert_eq!(estimate_tokens(""), 0);
+    assert_eq!(estimate_tokens("abcd"), 1);
+    assert_eq!(estimate_tokens("hello world!"), 3);
+    let cjk = estimate_tokens("你好世界测试");
+    assert!((3..=6).contains(&cjk));
+}
+
+#[test]
+fn test_prune_strips_zero_width_and_collapses_spaces() {
+    let raw = "  [e1] Button \"Microsoft\u{200B}   Edge\t\tTab\"   (50.0,10.0)";
+    let (pruned, stats) = prune_uia_tree(raw, 4000);
+    assert!(!pruned.contains('\u{200B}'));
+    assert!(pruned.contains("Microsoft Edge Tab"));
+    assert!(stats.raw_tokens_est >= stats.pruned_tokens_est);
+    assert!(stats.pruned_tokens_est > 0);
+}
+
+#[test]
+fn test_format_compact_history_empty_and_zero_limit() {
+    assert_eq!(format_compact_history(&[], 5), "none");
+    let h = vec![json!({"turn": 1, "results": [{"tool": "click", "ok": true}]})];
+    assert_eq!(format_compact_history(&h, 0), "none");
+}
+
+#[test]
+fn test_format_compact_history_shrinks_json_turns() {
+    let hist = vec![
+        json!({
+            "turn": 1,
+            "thought": "Click the search box and enter query text cleanly",
+            "results": [
+                {"tool": "click", "ok": true},
+                {"tool": "type_text", "ok": true}
+            ]
+        }),
+        json!({
+            "turn": 2,
+            "thought": "Submit form and wait",
+            "results": [
+                {"tool": "press_key", "ok": false, "error": "SendInput blocked by UIPI"}
+            ]
+        }),
+    ];
+    let raw_json = serde_json::to_string(&hist).unwrap();
+    let compact = format_compact_history(&hist, 5);
+    assert!(compact.contains("T1:click:ok,type_text:ok"));
+    assert!(compact.contains("T2:press_key:err(SendInput blocked"));
+    assert!(compact.len() * 2 < raw_json.len());
+}
+
+#[test]
+fn test_format_compact_history_respects_window_size() {
+    let hist: Vec<_> = (1..=6)
+        .map(|t| json!({"turn": t, "results": [{"tool": "click", "ok": true}]}))
+        .collect();
+    let compact = format_compact_history(&hist, 2);
+    assert!(!compact.contains("T4:"));
+    assert!(compact.contains("T5:click:ok"));
+    assert!(compact.contains("T6:click:ok"));
+}
+
+#[test]
+fn test_build_chat_payload_preserves_invariant_kv_prefix() {
+    let cfg = default_cfg();
+    let sys = "SYSTEM_PROMPT_INVARIANT";
+    let prefix = "Goal: Open settings\nTarget app: Edge";
+    let p1 = build_chat_payload(&cfg, "m1", sys, Some(prefix), "T1 dynamic state", None);
+    let p2 = build_chat_payload(
+        &cfg,
+        "m1",
+        sys,
+        Some(prefix),
+        "T2 changed state",
+        Some(b"png"),
+    );
+
+    assert_eq!(p1["cache_prompt"], true);
+    assert_eq!(p1["messages"][0], p2["messages"][0]);
+    assert_eq!(
+        p1["messages"][1]["content"][0],
+        p2["messages"][1]["content"][0]
+    );
+    assert_eq!(p1["messages"][1]["content"][0]["text"], prefix);
+    assert_eq!(p1["messages"][1]["content"][1]["text"], "T1 dynamic state");
+    assert_eq!(p2["messages"][1]["content"][1]["text"], "T2 changed state");
+    assert_eq!(p2["messages"][1]["content"][2]["type"], "image_url");
+}
+
+#[test]
+fn test_build_chat_payload_omits_cache_prompt_when_disabled() {
+    let mut cfg = default_cfg();
+    cfg.efficiency.cache_prompt = false;
+    let p = build_chat_payload(&cfg, "m1", "sys", None, "dyn", None);
+    assert!(p.get("cache_prompt").is_none());
+    assert_eq!(p["messages"][1]["content"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn test_efficiency_config_defaults_include_kv_cache_fields() {
+    let cfg = default_cfg();
+    assert!(cfg.efficiency.cache_prompt);
+    assert_eq!(cfg.efficiency.compact_history_turns, 5);
+    let ex = sample_cfg();
+    assert!(ex.efficiency.cache_prompt);
+    assert_eq!(ex.efficiency.compact_history_turns, 5);
 }

@@ -23,6 +23,10 @@ pub struct EfficiencyConfig {
     pub enable_action_batching: bool,
     #[serde(default = "default_max_batch")]
     pub max_batch_steps: usize,
+    #[serde(default = "default_true")]
+    pub cache_prompt: bool,
+    #[serde(default = "default_compact_history_turns")]
+    pub compact_history_turns: usize,
 }
 
 impl Default for EfficiencyConfig {
@@ -36,6 +40,8 @@ impl Default for EfficiencyConfig {
             diff_unchanged_threshold: default_diff_thresh(),
             enable_action_batching: true,
             max_batch_steps: default_max_batch(),
+            cache_prompt: true,
+            compact_history_turns: default_compact_history_turns(),
         }
     }
 }
@@ -57,6 +63,9 @@ fn default_diff_thresh() -> f64 {
 }
 fn default_max_batch() -> usize {
     6
+}
+fn default_compact_history_turns() -> usize {
+    5
 }
 fn default_api_url() -> String {
     "http://127.0.0.1:8080/v1".to_string()
