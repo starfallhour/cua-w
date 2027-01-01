@@ -27,6 +27,10 @@ pub struct EfficiencyConfig {
     pub cache_prompt: bool,
     #[serde(default = "default_compact_history_turns")]
     pub compact_history_turns: usize,
+    #[serde(default = "default_screenshot_max_width")]
+    pub screenshot_max_width: u32,
+    #[serde(default = "default_true")]
+    pub dedup_unchanged_screenshot: bool,
 }
 
 impl Default for EfficiencyConfig {
@@ -42,6 +46,8 @@ impl Default for EfficiencyConfig {
             max_batch_steps: default_max_batch(),
             cache_prompt: true,
             compact_history_turns: default_compact_history_turns(),
+            screenshot_max_width: default_screenshot_max_width(),
+            dedup_unchanged_screenshot: true,
         }
     }
 }
@@ -66,6 +72,9 @@ fn default_max_batch() -> usize {
 }
 fn default_compact_history_turns() -> usize {
     5
+}
+fn default_screenshot_max_width() -> u32 {
+    1280
 }
 fn default_api_url() -> String {
     "http://127.0.0.1:8080/v1".to_string()

@@ -559,6 +559,10 @@ pub fn open_url_in_browser(hwnd: HWND, url: &str) -> Result<(), String> {
 }
 
 pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
+    capture_window_png_scaled(hwnd, 1280)
+}
+
+pub fn capture_window_png_scaled(hwnd: HWND, max_w: u32) -> Result<(Vec<u8>, u32, u32), String> {
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect) == 0 {
@@ -667,10 +671,9 @@ pub fn capture_window_png(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
             return Err("GetDIBits returned 0 lines".to_string());
         }
 
-        // Fused downscale (HiDPI >1280px -> <=1280px) + BGRA->RGB PNG encoding in one pass.
+        // Fused downscale (HiDPI >max_w -> <=max_w) + BGRA->RGB PNG Sub-filter encoding in one pass.
         // Normalized [0, 100] coordinates remain invariant under uniform scaling.
-        const MAX_W: u32 = 1280;
-        encode_bgra_scaled_to_png(&buf, width as u32, height as u32, MAX_W)
+        encode_bgra_scaled_to_png(&buf, width as u32, height as u32, max_w)
     }
 }
 

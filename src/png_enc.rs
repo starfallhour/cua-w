@@ -23,13 +23,13 @@ const fn make_crc32_table() -> [u32; 256] {
 static CRC32_TABLE: [u32; 256] = make_crc32_table();
 
 /// Minimal zero-C PNG encoder (8-bit RGB) from top-down BGRA pixel buffer.
-/// Uses Filter 0 (None) + fast compression level 1 for minimal latency.
+/// Uses PNG Filter 1 (Sub) + fast compression level 1 for smaller UI screenshots at minimal latency.
 pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     encode_bgra_scaled_to_png(bgra, width, height, 0).map(|(png, _, _)| png)
 }
 
 /// Fused nearest-neighbor downscale (when `max_w > 0 && src_w > max_w`) and BGRA->RGB
-/// PNG encoding in a single pass with zero intermediate BGRA buffer allocation.
+/// PNG Filter 1 (Sub) encoding in a single pass with zero intermediate BGRA buffer allocation.
 pub fn encode_bgra_scaled_to_png(
     bgra: &[u8],
     src_w: u32,
@@ -67,12 +67,17 @@ pub fn encode_bgra_scaled_to_png(
     if out_w == src_w && out_h == src_h {
         let src_stride = sw * 4;
         for y in 0..sh {
-            raw.push(0u8); // Filter type 0 (None)
+            raw.push(1u8); // Filter type 1 (Sub): encodes delta from left RGB pixel
             let row = &bgra[y * src_stride..(y + 1) * src_stride];
+            let (mut pr, mut pg, mut pb) = (0u8, 0u8, 0u8);
             for px in row.as_chunks::<4>().0 {
-                raw.push(px[2]); // R
-                raw.push(px[1]); // G
-                raw.push(px[0]); // B
+                let (r, g, b) = (px[2], px[1], px[0]);
+                raw.push(r.wrapping_sub(pr));
+                raw.push(g.wrapping_sub(pg));
+                raw.push(b.wrapping_sub(pb));
+                pr = r;
+                pg = g;
+                pb = b;
             }
         }
     } else {
@@ -83,13 +88,18 @@ pub fn encode_bgra_scaled_to_png(
             sx_offsets.push(sx * 4);
         }
         for y in 0..oh {
-            raw.push(0u8); // Filter type 0 (None)
+            raw.push(1u8); // Filter type 1 (Sub): encodes delta from left RGB pixel
             let sy = ((y as u64 * src_h as u64) / out_h as u64).min((src_h - 1) as u64) as usize;
             let row = &bgra[sy * src_stride..(sy + 1) * src_stride];
+            let (mut pr, mut pg, mut pb) = (0u8, 0u8, 0u8);
             for &si in &sx_offsets {
-                raw.push(row[si + 2]); // R
-                raw.push(row[si + 1]); // G
-                raw.push(row[si]); // B
+                let (r, g, b) = (row[si + 2], row[si + 1], row[si]);
+                raw.push(r.wrapping_sub(pr));
+                raw.push(g.wrapping_sub(pg));
+                raw.push(b.wrapping_sub(pb));
+                pr = r;
+                pg = g;
+                pb = b;
             }
         }
     }
@@ -165,4 +175,16 @@ pub fn base64_encode_with_prefix(prefix: &str, input: &[u8]) -> String {
 /// Pure-Rust standard Base64 encoder (zero dependencies).
 pub fn base64_encode(input: &[u8]) -> String {
     base64_encode_with_prefix("", input)
+}
+
+/// Fast zero-dependency 64-bit FNV-1a fingerprint for screenshot frame deduplication.
+pub fn frame_hash_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }

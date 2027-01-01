@@ -7,7 +7,7 @@
 
 A tiny, native Rust Windows Computer-Use Agent (CUA) engine and stdio MCP server.
 
-`cua-w` talks directly to raw Win32 FFI (`EnumWindows`, `PrintWindow`, `SendInput`) and COM `IUIAutomation` (with batched `IUIAutomationCacheRequest`) with only **3 direct crates** (`serde`, `serde_json`, `miniz_oxide` — 13 total transitive crates, 8 linked into the release binary). No `windows-rs`, no `tokio`, no `reqwest`, no Python or Node runtime. It compiles down to a single **<1 MB** (`~894 KB` in `v0.1.6`) release binary with sub-second full window observation.
+`cua-w` talks directly to raw Win32 FFI (`EnumWindows`, `PrintWindow`, `SendInput`) and COM `IUIAutomation` (with batched `IUIAutomationCacheRequest`) with only **3 direct crates** (`serde`, `serde_json`, `miniz_oxide` — 13 total transitive crates, 8 linked into the release binary). No `windows-rs`, no `tokio`, no `reqwest`, no Python or Node runtime. It compiles down to a single **<1 MB** (`~895 KB` in `v0.1.7`) release binary with sub-second full window observation.
 
 ## Reference Benchmark (Author Machine)
 
@@ -23,6 +23,8 @@ Author-measured on Windows 11 (`x86_64`) via `cua-w bench` (`v0.1.4+`, `IUIAutom
 **Token & KV-cache slimming (`v0.1.5`):** `prompts/system_prompt.md` trimmed `-38.7%` (`2,931 B` → `1,796 B`), multi-turn history compressed into single-line telegraph summaries (`T1:click:ok,type_text:ok | T2:...`), and the invariant `system` + static `Goal / Target app` prefix kept ahead of dynamic state/screenshots with `cache_prompt: true` (default) plus zero-dep `estimate_tokens` reporting in `bench` and `run`.
 
 **Transport & COM session hardening (`v0.1.6`):** built-in HTTP/1.1 client reuses thread-local Keep-Alive TCP connections with exact `Content-Length`/chunked framing, transparent stale-socket reconnect, and bounded exponential backoff retries on transient `408/429/502/503/504` (honoring `Retry-After`, configurable via `http_max_retries`, default `2`); remaining UIA fallback paths (`uia_invoke_at_point`, `uia_set_value_focused`) now reuse the thread-local COM `UiaSession` and batched `CacheRequest`.
+
+**Vision payload slimming & frame dedup (`v0.1.7`):** PNG encoder upgraded from Filter Type 0 (None) to Filter Type 1 (Sub) with zero extra allocation for smaller desktop UI screenshots; added configurable `screenshot_max_width` (default `1280`) and 64-bit FNV-1a frame-hash deduplication (`dedup_unchanged_screenshot`, default `true`) in `run` to skip re-uploading identical consecutive frames (automatically bypassed when the model requests `need_vision: true`).
 
 Reproduce on your own Windows machine with the built-in benchmark subcommand (e.g., against Edge or built-in Notepad):
 

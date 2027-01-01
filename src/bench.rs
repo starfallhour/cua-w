@@ -116,7 +116,8 @@ pub fn run_bench_with_backend<B: DesktopBackend>(
         let (cap_res, uia_res) = thread::scope(|s| {
             let cap_handle = s.spawn(|| {
                 let t_cap = Instant::now();
-                let res = backend.capture_window_png(win.hwnd);
+                let res = backend
+                    .capture_window_png_scaled(win.hwnd, cfg.efficiency.screenshot_max_width);
                 (res, t_cap.elapsed().as_secs_f64() * 1000.0)
             });
             let t_uia = Instant::now();

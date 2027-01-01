@@ -9,7 +9,7 @@ use cua_w::llm::{
     extract_json_object, is_retryable_status, parse_host_port_prefix, parse_retry_after_ms,
     reset_http_pool,
 };
-use cua_w::png_enc::{base64_encode, encode_bgra_to_png};
+use cua_w::png_enc::{base64_encode, encode_bgra_to_png, frame_hash_64};
 use cua_w::{truncate_utf8, validate_norm_coords};
 use serde_json::json;
 use std::path::Path;
@@ -1060,4 +1060,114 @@ fn test_http_respects_zero_max_retries() {
     reset_http_pool();
     srv.join().unwrap();
     assert_eq!(req_count.load(Ordering::SeqCst), 1);
+}
+
+// ---------- v0.1.7 PNG Sub-filter, configurable scaling & frame hash dedup (5) ----------
+
+fn extract_idat_payload(png: &[u8]) -> Vec<u8> {
+    let mut pos = 8usize;
+    let mut idat = Vec::new();
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let data = &png[pos + 8..pos + 8 + len];
+        if kind == b"IDAT" {
+            idat.extend_from_slice(data);
+        }
+        pos += 12 + len;
+    }
+    idat
+}
+
+#[test]
+fn test_png_sub_filter_roundtrip_pixel_exact() {
+    let (w, h) = (5usize, 3usize);
+    let mut bgra = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let b = ((x * 37 + y * 13) % 256) as u8;
+            let g = ((x * 19 + y * 53 + 10) % 256) as u8;
+            let r = ((x * 71 + y * 29 + 200) % 256) as u8;
+            bgra.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    let png = encode_bgra_to_png(&bgra, w as u32, h as u32).unwrap();
+    let idat = extract_idat_payload(&png);
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).unwrap();
+    assert_eq!(raw.len(), h * (1 + w * 3));
+
+    for y in 0..h {
+        let row = &raw[y * (1 + w * 3)..(y + 1) * (1 + w * 3)];
+        assert_eq!(row[0], 1, "expected PNG Filter Type 1 (Sub)");
+        let (mut pr, mut pg, mut pb) = (0u8, 0u8, 0u8);
+        for x in 0..w {
+            let r = row[1 + x * 3].wrapping_add(pr);
+            let g = row[1 + x * 3 + 1].wrapping_add(pg);
+            let b = row[1 + x * 3 + 2].wrapping_add(pb);
+            pr = r;
+            pg = g;
+            pb = b;
+            let src_i = (y * w + x) * 4;
+            assert_eq!((r, g, b), (bgra[src_i + 2], bgra[src_i + 1], bgra[src_i]));
+        }
+    }
+}
+
+#[test]
+fn test_png_sub_filter_scaled_roundtrip() {
+    let (sw, sh) = (16usize, 8usize);
+    let mut bgra = Vec::with_capacity(sw * sh * 4);
+    for y in 0..sh {
+        for x in 0..sw {
+            bgra.extend_from_slice(&[(x * 15) as u8, (y * 30) as u8, 128u8, 255u8]);
+        }
+    }
+    let (png, ow, oh) =
+        cua_w::png_enc::encode_bgra_scaled_to_png(&bgra, sw as u32, sh as u32, 8).unwrap();
+    assert_eq!((ow, oh), (8, 4));
+    let idat = extract_idat_payload(&png);
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).unwrap();
+    assert_eq!(raw.len(), (oh as usize) * (1 + (ow as usize) * 3));
+    for y in 0..(oh as usize) {
+        assert_eq!(raw[y * (1 + (ow as usize) * 3)], 1);
+    }
+}
+
+#[test]
+fn test_png_sub_filter_compresses_ui_gradient_compactly() {
+    let (w, h) = (256usize, 64usize);
+    let mut bgra = Vec::with_capacity(w * h * 4);
+    for _y in 0..h {
+        for x in 0..w {
+            let v = x as u8;
+            bgra.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let png = encode_bgra_to_png(&bgra, w as u32, h as u32).unwrap();
+    assert!(
+        png.len() < (w * h * 3) / 10,
+        "Sub-filtered PNG should compress smooth UI gradient to <10% raw size, got {} bytes",
+        png.len()
+    );
+}
+
+#[test]
+fn test_frame_hash_64_deterministic_and_sensitive() {
+    let mut buf = vec![0x20u8; 4096];
+    let h1 = frame_hash_64(&buf);
+    let h2 = frame_hash_64(&buf);
+    assert_eq!(h1, h2);
+    buf[2048] ^= 0x01;
+    let h3 = frame_hash_64(&buf);
+    assert_ne!(h1, h3);
+}
+
+#[test]
+fn test_efficiency_config_v017_vision_defaults() {
+    let cfg = default_cfg();
+    assert_eq!(cfg.efficiency.screenshot_max_width, 1280);
+    assert!(cfg.efficiency.dedup_unchanged_screenshot);
+    let ex = sample_cfg();
+    assert_eq!(ex.efficiency.screenshot_max_width, 1280);
+    assert!(ex.efficiency.dedup_unchanged_screenshot);
 }

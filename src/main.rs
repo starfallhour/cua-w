@@ -30,6 +30,7 @@ mod win_main {
         self, compute_uia_diff, estimate_tokens, format_compact_history, prune_uia_tree,
     };
     use cua_w::llm::{call_llm_vision_cached, check_llm_models};
+    use cua_w::png_enc::frame_hash_64;
     use cua_w::win32;
     use cua_w::{truncate_utf8, validate_norm_coords};
     use serde_json::{json, Value};
@@ -144,9 +145,10 @@ mod win_main {
         let t0 = Instant::now();
         let win = win32::resolve_target_window(app, None)?;
         let ((cap_res, cap_ms), (uia, uia_ms)) = thread::scope(|s| {
-            let cap_handle = s.spawn(|| {
+            let max_w = cfg.efficiency.screenshot_max_width;
+            let cap_handle = s.spawn(move || {
                 let t_cap = Instant::now();
-                let res = win32::capture_window_png(win.hwnd);
+                let res = win32::capture_window_png_scaled(win.hwnd, max_w);
                 (res, t_cap.elapsed().as_millis() as u64)
             });
             let t_uia = Instant::now();
@@ -298,11 +300,13 @@ mod win_main {
 
         let mut history: Vec<Value> = Vec::new();
         let mut prev_pruned_ui = String::new();
+        let mut last_sent_img_hash: Option<u64> = None;
         let mut last_action_ts = Instant::now();
         let mut force_vision_next = true;
         let mut total_actions = 0usize;
         let mut images_sent = 0usize;
         let mut images_skipped = 0usize;
+        let mut images_deduped = 0usize;
         let mut prompt_tokens_est_total = 0usize;
         let mut final_status = "max_steps_reached".to_string();
         let mut final_summary = format!("Reached max_steps={max_steps} without completion.");
@@ -320,9 +324,11 @@ mod win_main {
 
             let predict_img = cfg.include_screenshot
                 && (vision_mode == "always" || (vision_mode != "never" && force_vision_next));
+            let max_w = cfg.efficiency.screenshot_max_width;
             let (uia, pre_cap) = if predict_img {
                 thread::scope(|s| {
-                    let cap_handle = s.spawn(|| win32::capture_window_png(active_win.hwnd));
+                    let cap_handle =
+                        s.spawn(move || win32::capture_window_png_scaled(active_win.hwnd, max_w));
                     let uia = win32::walk_uia_tree(active_win.hwnd, active_win.rect, 1500)
                         .unwrap_or_default();
                     let cap = cap_handle
@@ -398,15 +404,28 @@ mod win_main {
                 };
             force_vision_next = false;
 
+            let mut image_deduped = false;
             let png_opt = if send_img {
-                let cap_result =
-                    pre_cap.unwrap_or_else(|| win32::capture_window_png(active_win.hwnd));
+                let cap_result = pre_cap
+                    .unwrap_or_else(|| win32::capture_window_png_scaled(active_win.hwnd, max_w));
                 match cap_result {
                     Ok((png, _, _)) => {
-                        let img_file = run_dir.join(format!("turn_{turn:02}.png"));
-                        shot_writer.write(img_file, png.clone());
-                        images_sent += 1;
-                        Some(png)
+                        let hash = frame_hash_64(&png);
+                        let is_dup = cfg.efficiency.dedup_unchanged_screenshot
+                            && vision_mode != "always"
+                            && last_sent_img_hash == Some(hash);
+                        if is_dup {
+                            image_deduped = true;
+                            images_skipped += 1;
+                            images_deduped += 1;
+                            None
+                        } else {
+                            last_sent_img_hash = Some(hash);
+                            let img_file = run_dir.join(format!("turn_{turn:02}.png"));
+                            shot_writer.write(img_file, png.clone());
+                            images_sent += 1;
+                            Some(png)
+                        }
                     }
                     Err(_) => {
                         images_skipped += 1;
@@ -425,10 +444,16 @@ mod win_main {
             };
             let compact_hist =
                 format_compact_history(&history, cfg.efficiency.compact_history_turns);
+            let img_flag = if png_opt.is_some() {
+                "1"
+            } else if image_deduped {
+                "0(same)"
+            } else {
+                "0"
+            };
             let dynamic_msg = format!(
-                "Win: \"{}\" | T{turn}/{max_steps} dt={elapsed_ms}ms chg={changed_ratio} img={}\nHist: {compact_hist}\nUI({}):\n{ui_payload}",
+                "Win: \"{}\" | T{turn}/{max_steps} dt={elapsed_ms}ms chg={changed_ratio} img={img_flag}\nHist: {compact_hist}\nUI({}):\n{ui_payload}",
                 active_win.title,
-                if png_opt.is_some() { 1 } else { 0 },
                 if used_diff { "diff" } else { "pruned" },
             );
             prompt_tokens_est_total += kv_prefix_tokens_est + estimate_tokens(&dynamic_msg);
@@ -502,6 +527,7 @@ mod win_main {
 
             if need_vision && steps.is_empty() {
                 force_vision_next = true;
+                last_sent_img_hash = None;
                 append_trace(
                     &trace_path,
                     &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "need_vision_retry": true}),
@@ -561,7 +587,7 @@ mod win_main {
             history.push(json!({"turn": turn, "thought": thought, "results": exec_results}));
             append_trace(
                 &trace_path,
-                &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "image_sent": png_opt.is_some(), "used_diff": used_diff, "uia_stats": uia_stats, "results": exec_results}),
+                &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "image_sent": png_opt.is_some(), "image_deduped": image_deduped, "used_diff": used_diff, "uia_stats": uia_stats, "results": exec_results}),
             );
         }
 
@@ -579,6 +605,7 @@ mod win_main {
             "actions_executed": total_actions,
             "images_sent": images_sent,
             "images_skipped": images_skipped,
+            "images_deduped": images_deduped,
             "kv_prefix_tokens_est": kv_prefix_tokens_est,
             "prompt_tokens_est_total": prompt_tokens_est_total,
             "summary": final_summary,

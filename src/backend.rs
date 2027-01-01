@@ -42,6 +42,14 @@ pub trait DesktopBackend: Sync {
 
     fn capture_window_png(&self, hwnd: isize) -> Result<(Vec<u8>, u32, u32), String>;
 
+    fn capture_window_png_scaled(
+        &self,
+        hwnd: isize,
+        _max_w: u32,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        self.capture_window_png(hwnd)
+    }
+
     fn walk_uia_tree(
         &self,
         hwnd: isize,
@@ -70,6 +78,14 @@ impl DesktopBackend for Win32Backend {
 
     fn capture_window_png(&self, hwnd: isize) -> Result<(Vec<u8>, u32, u32), String> {
         crate::win32::capture_window_png(hwnd)
+    }
+
+    fn capture_window_png_scaled(
+        &self,
+        hwnd: isize,
+        max_w: u32,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        crate::win32::capture_window_png_scaled(hwnd, max_w)
     }
 
     fn walk_uia_tree(
