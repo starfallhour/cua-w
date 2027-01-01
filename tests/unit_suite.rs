@@ -679,7 +679,8 @@ fn test_format_compact_history_respects_window_size() {
 
 #[test]
 fn test_build_chat_payload_preserves_invariant_kv_prefix() {
-    let cfg = default_cfg();
+    let mut cfg = default_cfg();
+    cfg.efficiency.cache_prompt = true;
     let sys = "SYSTEM_PROMPT_INVARIANT";
     let prefix = "Goal: Open settings\nTarget app: Edge";
     let p1 = build_chat_payload(&cfg, "m1", sys, Some(prefix), "T1 dynamic state", None);
@@ -706,8 +707,8 @@ fn test_build_chat_payload_preserves_invariant_kv_prefix() {
 
 #[test]
 fn test_build_chat_payload_omits_cache_prompt_when_disabled() {
-    let mut cfg = default_cfg();
-    cfg.efficiency.cache_prompt = false;
+    let cfg = default_cfg();
+    assert!(!cfg.efficiency.cache_prompt);
     let p = build_chat_payload(&cfg, "m1", "sys", None, "dyn", None);
     assert!(p.get("cache_prompt").is_none());
     assert_eq!(p["messages"][1]["content"].as_array().unwrap().len(), 1);
@@ -716,10 +717,10 @@ fn test_build_chat_payload_omits_cache_prompt_when_disabled() {
 #[test]
 fn test_efficiency_config_defaults_include_kv_cache_fields() {
     let cfg = default_cfg();
-    assert!(cfg.efficiency.cache_prompt);
+    assert!(!cfg.efficiency.cache_prompt);
     assert_eq!(cfg.efficiency.compact_history_turns, 5);
     let ex = sample_cfg();
-    assert!(ex.efficiency.cache_prompt);
+    assert!(!ex.efficiency.cache_prompt);
     assert_eq!(ex.efficiency.compact_history_turns, 5);
 }
 
@@ -1170,4 +1171,91 @@ fn test_efficiency_config_v017_vision_defaults() {
     let ex = sample_cfg();
     assert_eq!(ex.efficiency.screenshot_max_width, 1280);
     assert!(ex.efficiency.dedup_unchanged_screenshot);
+}
+
+// ---------- v0.1.8 strict OpenAI/Gemini cache_prompt compatibility (1) ----------
+
+fn read_mock_http_body(reader: &mut std::io::BufReader<std::net::TcpStream>) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    let mut content_len = 0usize;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&body).to_string())
+}
+
+#[test]
+fn test_http_400_unknown_cache_prompt_auto_fallback() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    reset_http_pool();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+
+        let body1 = read_mock_http_body(&mut reader).unwrap();
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        assert!(body1.contains("\"cache_prompt\":true"));
+        let err_body = r#"{"error":{"message":"Invalid JSON payload received. Unknown name \"cache_prompt\": Cannot find field."}}"#;
+        let r1 = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        reader.get_mut().write_all(r1.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+
+        let body2 = read_mock_http_body(&mut reader).unwrap();
+        req_count_srv.fetch_add(1, Ordering::SeqCst);
+        assert!(!body2.contains("cache_prompt"));
+        let ok_body =
+            r#"{"choices":[{"message":{"content":"{\"status\":\"done\",\"steps\":[]}"}}]}"#;
+        let r2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        reader.get_mut().write_all(r2.as_bytes()).unwrap();
+        reader.get_mut().flush().unwrap();
+    });
+
+    let mut cfg = default_cfg();
+    cfg.api_base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.efficiency.cache_prompt = true;
+
+    let (parsed, _, _) = call_llm_vision_cached(&cfg, "m1", "sys", None, "state", None).unwrap();
+    assert_eq!(parsed["status"], "done");
+    reset_http_pool();
+    srv.join().unwrap();
+    assert_eq!(req_count.load(Ordering::SeqCst), 2);
 }

@@ -22,7 +22,7 @@
     "diff_unchanged_threshold": 0.55,
     "enable_action_batching": true,
     "max_batch_steps": 6,
-    "cache_prompt": true,
+    "cache_prompt": false,
     "compact_history_turns": 5,
     "screenshot_max_width": 1280,
     "dedup_unchanged_screenshot": true

@@ -26,6 +26,8 @@ Author-measured on Windows 11 (`x86_64`) via `cua-w bench` (`v0.1.4+`, `IUIAutom
 
 **Vision payload slimming & frame dedup (`v0.1.7`):** PNG encoder upgraded from Filter Type 0 (None) to Filter Type 1 (Sub) with zero extra allocation for smaller desktop UI screenshots; added configurable `screenshot_max_width` (default `1280`) and 64-bit FNV-1a frame-hash deduplication (`dedup_unchanged_screenshot`, default `true`) in `run` to skip re-uploading identical consecutive frames (automatically bypassed when the model requests `need_vision: true`).
 
+**Strict OpenAI / Gemini API compatibility (`v0.1.8`):** `efficiency.cache_prompt` now defaults to `false` (opt-in for `llama-server` / backends supporting the non-standard `cache_prompt` field) so strict OpenAI-compatible gateways (such as Google Gemini) never reject requests with HTTP `400 Unknown name "cache_prompt"`, while still preserving automatic prefix KV caching via the invariant `system` + static prefix layout; if `cache_prompt: true` is explicitly set and rejected with HTTP `400` mentioning `cache_prompt`, `cua-w` automatically strips the field and retries once.
+
 Reproduce on your own Windows machine with the built-in benchmark subcommand (e.g., against Edge or built-in Notepad):
 
 ```powershell
@@ -53,7 +55,7 @@ The release binary is written to `target\release\cua-w.exe`.
 
 ## Configuration
 
-Copy `config.example.json` to `config.json` and point `api_base_url` at an OpenAI-compatible `http://` endpoint (e.g. `llama-server`, `vllm`, `ollama`, or a local reverse proxy). Set your key via the `CUA_W_API_KEY` or `OPENAI_API_KEY` environment variable. Under `efficiency`, `cache_prompt` (default `true`) enables KV-cache prefix reuse and `compact_history_turns` (default `5`) controls how many recent turns are kept in compact telegraph format.
+Copy `config.example.json` to `config.json` and point `api_base_url` at an OpenAI-compatible `http://` endpoint (e.g. `llama-server`, `vllm`, `ollama`, or a local reverse proxy). Set your key via the `CUA_W_API_KEY` or `OPENAI_API_KEY` environment variable. Under `efficiency`, `cache_prompt` (default `false`; set `true` for `llama-server`) toggles the `llama.cpp` `cache_prompt` request field, and `compact_history_turns` (default `5`) controls how many recent turns are kept in compact telegraph format.
 
 > **Transport note (HTTP only, no built-in TLS):** To stay at 3 direct crates with zero TLS stack, `cua-w` only speaks plaintext `http://`. Direct `https://` URLs are rejected; non-localhost `http://` hosts are also blocked by default unless `"allow_insecure_http": true` is explicitly set in `config.json`. For remote HTTPS APIs, route through a local reverse proxy on `127.0.0.1`.
 

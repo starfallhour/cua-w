@@ -23,7 +23,7 @@ pub struct EfficiencyConfig {
     pub enable_action_batching: bool,
     #[serde(default = "default_max_batch")]
     pub max_batch_steps: usize,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub cache_prompt: bool,
     #[serde(default = "default_compact_history_turns")]
     pub compact_history_turns: usize,
@@ -44,7 +44,7 @@ impl Default for EfficiencyConfig {
             diff_unchanged_threshold: default_diff_thresh(),
             enable_action_batching: true,
             max_batch_steps: default_max_batch(),
-            cache_prompt: true,
+            cache_prompt: false,
             compact_history_turns: default_compact_history_turns(),
             screenshot_max_width: default_screenshot_max_width(),
             dedup_unchanged_screenshot: true,

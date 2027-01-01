@@ -683,7 +683,7 @@ pub fn call_llm_vision_cached(
         Some(api_key.as_str())
     };
 
-    let payload = build_chat_payload(
+    let mut payload = build_chat_payload(
         cfg,
         model,
         system_prompt,
@@ -695,7 +695,7 @@ pub fn call_llm_vision_cached(
 
     let t0 = Instant::now();
     let path = format!("{prefix}/chat/completions");
-    let (status, body) = http_request(&HttpReq {
+    let (mut status, mut body) = http_request(&HttpReq {
         host: &host,
         port,
         method: "POST",
@@ -705,6 +705,31 @@ pub fn call_llm_vision_cached(
         timeout_s: cfg.http_timeout_s,
         max_retries: cfg.http_max_retries,
     })?;
+
+    // Auto-fallback: if a strict OpenAI-compatible backend (e.g. Gemini) rejects
+    // the non-standard llama.cpp `cache_prompt` extension with HTTP 400, strip it
+    // and retry once transparently.
+    if status == 400
+        && cfg.efficiency.cache_prompt
+        && body.to_ascii_lowercase().contains("cache_prompt")
+    {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("cache_prompt");
+        }
+        let fallback_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let retry_res = http_request(&HttpReq {
+            host: &host,
+            port,
+            method: "POST",
+            path: &path,
+            api_key: key_opt,
+            body: Some(&fallback_bytes),
+            timeout_s: cfg.http_timeout_s,
+            max_retries: cfg.http_max_retries,
+        })?;
+        status = retry_res.0;
+        body = retry_res.1;
+    }
     let latency_ms = t0.elapsed().as_millis() as u64;
 
     if !(200..300).contains(&status) {
