@@ -434,3 +434,138 @@ pub fn check_step_safety(tool: &str, args: &Value, cfg: &CuaConfig) -> Option<St
     }
     None
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyKeywordMatch {
+    pub keyword: String,
+    pub matched_line: String,
+}
+
+fn contains_keyword_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let check_left = n_bytes.first().is_some_and(u8::is_ascii_alphanumeric);
+    let check_right = n_bytes.last().is_some_and(u8::is_ascii_alphanumeric);
+
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let left_ok = !check_left || start == 0 || !h_bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok =
+            !check_right || end == h_bytes.len() || !h_bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        // Advance to next valid UTF-8 char boundary
+        let next_step = haystack[start..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        search_from = start + next_step;
+    }
+    false
+}
+
+/// Scans a UIA tree for safety stop keywords on visible on-screen elements only.
+///
+/// Ignores zero-area/hidden nodes (lines without `[eN]` bounding boxes) and browser
+/// `TabItem` chrome entries so unrelated background tabs or invisible DOM nodes do not
+/// trigger false-positive `need_human` stops. ASCII keywords require word boundaries
+/// (e.g. `"2fa"` matches `"Enter 2FA code"` but not `"0x2fa9c"`).
+pub fn find_safety_stop_keyword(ui_tree: &str, keywords: &[String]) -> Option<SafetyKeywordMatch> {
+    let norm_kws: Vec<(&str, String)> = keywords
+        .iter()
+        .map(|k| (k.as_str(), k.trim().to_lowercase()))
+        .filter(|(_, low)| !low.is_empty())
+        .collect();
+    if norm_kws.is_empty() {
+        return None;
+    }
+
+    for raw_line in ui_tree.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with("[e") {
+            continue;
+        }
+        let Some(bracket_end) = trimmed.find("] ") else {
+            continue;
+        };
+        let rest = &trimmed[bracket_end + 2..];
+        let role = rest.split_whitespace().next().unwrap_or("");
+        if role.eq_ignore_ascii_case("TabItem") {
+            continue;
+        }
+        let semantic = rest.strip_prefix(role).unwrap_or(rest).trim();
+        let semantic = if let Some(paren_idx) = semantic.rfind(" (") {
+            if semantic.ends_with(')') {
+                semantic[..paren_idx].trim()
+            } else {
+                semantic
+            }
+        } else {
+            semantic
+        };
+        if semantic.is_empty() {
+            continue;
+        }
+        let low_sem = semantic.to_lowercase();
+        for (orig_kw, low_kw) in &norm_kws {
+            if contains_keyword_boundary(&low_sem, low_kw) {
+                return Some(SafetyKeywordMatch {
+                    keyword: (*orig_kw).to_string(),
+                    matched_line: trimmed.to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Looks up the trimmed UIA tree line for an exact element ID (e.g. `"e12"` -> `[e12] Button "OK" (50.0,40.0)`).
+pub fn lookup_element_label(ui_tree: &str, element_id: &str) -> Option<String> {
+    let eid = element_id.trim();
+    if eid.is_empty() {
+        return None;
+    }
+    let prefix = format!("[{eid}] ");
+    for line in ui_tree.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(&prefix) {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Produces a redacted, bounded copy of step arguments safe for `trace.jsonl` auditing.
+pub fn sanitize_step_args(tool: &str, args: &Value) -> Value {
+    let Some(obj) = args.as_object() else {
+        return args.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    let is_text_tool = matches!(tool.to_lowercase().as_str(), "type_text" | "set_value");
+    for (k, v) in obj {
+        if let Some(s) = v.as_str() {
+            let redacted = redact_text(s);
+            if is_text_tool && matches!(k.as_str(), "text" | "value") {
+                out.insert(
+                    "text_len".to_string(),
+                    Value::Number(serde_json::Number::from(s.chars().count())),
+                );
+                let preview: String = redacted.chars().take(64).collect();
+                out.insert(k.clone(), Value::String(preview));
+            } else {
+                let preview: String = redacted.chars().take(160).collect();
+                out.insert(k.clone(), Value::String(preview));
+            }
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}

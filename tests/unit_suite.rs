@@ -1259,3 +1259,129 @@ fn test_http_400_unknown_cache_prompt_auto_fallback() {
     srv.join().unwrap();
     assert_eq!(req_count.load(Ordering::SeqCst), 2);
 }
+
+// ---------- v0.1.9 visible-only safety stop & action-audit trace helpers (7) ----------
+
+#[test]
+fn test_safety_keyword_matches_visible_element_with_word_boundary() {
+    use cua_w::config::find_safety_stop_keyword;
+
+    let kws = vec![
+        "captcha".to_string(),
+        "2fa".to_string(),
+        "验证码".to_string(),
+    ];
+    let tree = "\
+[e1] Document \"Sign in\" (50.0,50.0)
+  [e2] Text \"Please complete the CAPTCHA below\" (45.0,32.0)
+";
+    let hit = find_safety_stop_keyword(tree, &kws).expect("expected visible captcha match");
+    assert_eq!(hit.keyword, "captcha");
+    assert!(hit.matched_line.contains("[e2]"));
+
+    let tree_2fa = "[e7] Button \"Enter 2FA code\" (50.0,60.0)";
+    let hit2 = find_safety_stop_keyword(tree_2fa, &kws).expect("expected visible 2fa match");
+    assert_eq!(hit2.keyword, "2fa");
+
+    let tree_cjk = "[e9] Edit \"请输入短信验证码\" (50.0,40.0)";
+    let hit3 = find_safety_stop_keyword(tree_cjk, &kws).expect("expected visible CJK match");
+    assert_eq!(hit3.keyword, "验证码");
+}
+
+#[test]
+fn test_safety_keyword_ignores_hidden_zero_area_nodes() {
+    use cua_w::config::find_safety_stop_keyword;
+
+    let kws = vec!["captcha".to_string(), "verification code".to_string()];
+    let tree = "\
+Text \"hidden captcha widget\"
+Pane \"verification code modal (offscreen)\"
+[e1] Button \"Continue\" (50.0,50.0)
+";
+    assert!(find_safety_stop_keyword(tree, &kws).is_none());
+}
+
+#[test]
+fn test_safety_keyword_ignores_background_tab_items() {
+    use cua_w::config::find_safety_stop_keyword;
+
+    let kws = vec!["captcha".to_string(), "2fa".to_string()];
+    let tree = "\
+[e1] TabItem \"2FA Recovery Guide - Docs\" (12.0,2.5)
+[e2] TabItem \"reCAPTCHA v3 Overview\" (28.0,2.5)
+[e3] Document \"Dashboard\" (50.0,55.0)
+  [e4] Button \"Refresh\" (80.0,20.0)
+";
+    assert!(find_safety_stop_keyword(tree, &kws).is_none());
+}
+
+#[test]
+fn test_safety_keyword_ignores_alphanumeric_substrings() {
+    use cua_w::config::find_safety_stop_keyword;
+
+    let kws = vec!["2fa".to_string(), "captcha".to_string()];
+    let tree = "\
+[e1] Link \"commit 0x2fa9c8\" (30.0,40.0)
+[e2] Text \"token_a2fa3_ok\" (30.0,50.0)
+[e3] Text \"mycaptcha123\" (30.0,60.0)
+";
+    assert!(find_safety_stop_keyword(tree, &kws).is_none());
+}
+
+#[test]
+fn test_lookup_element_label_finds_exact_id() {
+    use cua_w::config::lookup_element_label;
+
+    let tree = "\
+[e1] Button \"First\" (10.0,10.0)
+  [e12] Button \"Submit Order\" (42.5,61.0)
+  [e120] Link \"Help\" (90.0,95.0)
+";
+    assert_eq!(
+        lookup_element_label(tree, "e12").as_deref(),
+        Some("[e12] Button \"Submit Order\" (42.5,61.0)")
+    );
+    assert_eq!(
+        lookup_element_label(tree, "e1").as_deref(),
+        Some("[e1] Button \"First\" (10.0,10.0)")
+    );
+    assert!(lookup_element_label(tree, "e99").is_none());
+}
+
+#[test]
+fn test_sanitize_step_args_redacts_secrets_and_caps_text() {
+    use cua_w::config::sanitize_step_args;
+
+    let long_txt = "a".repeat(120);
+    let sanitized = sanitize_step_args("type_text", &json!({"text": long_txt, "clear": true}));
+    assert_eq!(sanitized["text_len"], 120);
+    assert_eq!(sanitized["text"].as_str().unwrap().len(), 64);
+    assert_eq!(sanitized["clear"], true);
+
+    let secret_args = sanitize_step_args(
+        "type_text",
+        &json!({"text": "Bearer eyJ_dummy_secret_value"}),
+    );
+    assert_eq!(secret_args["text"], "<REDACTED_LINE>");
+}
+
+#[test]
+fn test_compact_history_compatible_with_enriched_trace_results() {
+    let hist = vec![json!({
+        "turn": 1,
+        "thought": "click submit",
+        "results": [{
+            "tool": "click",
+            "ok": true,
+            "args": {"element_id": "e12"},
+            "resolved": {
+                "element_id": "e12",
+                "target": "[e12] Button \"Submit\" (42.5,61.0)",
+                "norm_xy": [42.5, 61.0],
+                "screen_xy": [640, 480],
+                "via": "element_screen_pt"
+            }
+        }]
+    })];
+    assert_eq!(format_compact_history(&hist, 5), "T1:click:ok");
+}

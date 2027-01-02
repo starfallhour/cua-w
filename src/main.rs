@@ -24,7 +24,9 @@ mod win_main {
     use cua_w::backend::Win32Backend;
     use cua_w::bench::{run_bench_with_backend, BenchOpts};
     use cua_w::config::{
-        check_app_safety, check_step_safety, load_config, project_root, redact_text, CuaConfig,
+        check_app_safety, check_step_safety, find_safety_stop_keyword, load_config,
+        lookup_element_label, normalize_hotkey, project_root, redact_text, sanitize_step_args,
+        CuaConfig,
     };
     use cua_w::diff::{
         self, compute_uia_diff, estimate_tokens, format_compact_history, prune_uia_tree,
@@ -346,17 +348,24 @@ mod win_main {
             let raw_ui = redact_text(&uia.tree_text);
 
             if !opts.ignore_safety_keywords {
-                let low_ui = raw_ui.to_lowercase();
-                if let Some(kw) = cfg
-                    .safety_stop_keywords
-                    .iter()
-                    .find(|k| !k.is_empty() && low_ui.contains(&k.to_lowercase()))
-                {
+                if let Some(hit) = find_safety_stop_keyword(&raw_ui, &cfg.safety_stop_keywords) {
                     final_status = "need_human".to_string();
                     final_summary = format!(
-                        "Safety stop triggered at turn {turn}: detected '{kw}' in UI tree."
+                        "Safety stop triggered at turn {turn}: detected '{}' on visible UI element: {}",
+                        hit.keyword, hit.matched_line
                     );
-                    append_trace(&trace_path, &json!({"turn": turn, "safety_stop": kw}));
+                    append_trace(
+                        &trace_path,
+                        &json!({
+                            "turn": turn,
+                            "safety_stop": hit.keyword,
+                            "matched_line": hit.matched_line,
+                            "window": {
+                                "title": redact_text(&active_win.title),
+                                "process": active_win.process
+                            }
+                        }),
+                    );
                     break;
                 }
             }
@@ -547,14 +556,21 @@ mod win_main {
                     active_win.hwnd,
                     st_tool,
                     st_args,
+                    &raw_ui,
                     &uia.element_centers,
                     &uia.element_screen_pts,
                     cfg.step_delay_s,
                 );
                 total_actions += 1;
+                let safe_args = sanitize_step_args(st_tool, st_args);
                 match step_res {
-                    Ok(()) => {
-                        exec_results.push(json!({"tool": st_tool, "ok": true}));
+                    Ok(resolved) => {
+                        exec_results.push(json!({
+                            "tool": st_tool,
+                            "ok": true,
+                            "args": safe_args,
+                            "resolved": resolved
+                        }));
                         if matches!(
                             st_tool.to_lowercase().as_str(),
                             "open_url" | "click" | "double_click" | "perform_action"
@@ -563,7 +579,12 @@ mod win_main {
                         }
                     }
                     Err(err_msg) => {
-                        exec_results.push(json!({"tool": st_tool, "ok": false, "error": err_msg}));
+                        exec_results.push(json!({
+                            "tool": st_tool,
+                            "ok": false,
+                            "args": safe_args,
+                            "error": err_msg
+                        }));
                         force_vision_next = true;
                         break;
                     }
@@ -587,7 +608,22 @@ mod win_main {
             history.push(json!({"turn": turn, "thought": thought, "results": exec_results}));
             append_trace(
                 &trace_path,
-                &json!({"turn": turn, "model": used_model, "llm_ms": llm_ms, "image_sent": png_opt.is_some(), "image_deduped": image_deduped, "used_diff": used_diff, "uia_stats": uia_stats, "results": exec_results}),
+                &json!({
+                    "turn": turn,
+                    "model": used_model,
+                    "llm_ms": llm_ms,
+                    "thought": thought,
+                    "changed_ratio": changed_ratio,
+                    "window": {
+                        "title": redact_text(&active_win.title),
+                        "process": active_win.process
+                    },
+                    "image_sent": png_opt.is_some(),
+                    "image_deduped": image_deduped,
+                    "used_diff": used_diff,
+                    "uia_stats": uia_stats,
+                    "results": exec_results
+                }),
             );
         }
 
@@ -618,26 +654,40 @@ mod win_main {
         hwnd: isize,
         tool: &str,
         args: &Value,
+        raw_ui: &str,
         element_centers: &std::collections::HashMap<String, (f64, f64)>,
         element_screen_pts: &std::collections::HashMap<String, (i32, i32)>,
         default_wait_s: f64,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         match tool.to_lowercase().as_str() {
             "click" | "perform_action" | "double_click" => {
                 let right = args.get("button").and_then(|v| v.as_str()) == Some("right");
+                let button = if right { "right" } else { "left" };
                 let is_double = tool.eq_ignore_ascii_case("double_click")
                     || args
                         .get("double")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                 if let Some(eid) = args.get("element_id").and_then(|v| v.as_str()) {
+                    let target = lookup_element_label(raw_ui, eid);
                     if let Some(&(px, py)) = element_screen_pts.get(eid) {
                         win32::click_screen_pt(hwnd, px, py, right)?;
                         if is_double {
                             thread::sleep(Duration::from_millis(45));
                             win32::click_screen_pt(hwnd, px, py, right)?;
                         }
-                        return Ok(());
+                        let norm = element_centers.get(eid).map(|&(nx, ny)| {
+                            json!([(nx * 10.0).round() / 10.0, (ny * 10.0).round() / 10.0])
+                        });
+                        return Ok(json!({
+                            "via": "element_screen_pt",
+                            "element_id": eid,
+                            "target": target,
+                            "norm_xy": norm,
+                            "screen_xy": [px, py],
+                            "button": button,
+                            "double": is_double
+                        }));
                     }
                     let parts: Vec<&str> = eid.split(',').collect();
                     if parts.len() == 2 {
@@ -651,7 +701,13 @@ mod win_main {
                                 thread::sleep(Duration::from_millis(45));
                                 win32::click_normalized(hwnd, vx, vy, right)?;
                             }
-                            return Ok(());
+                            return Ok(json!({
+                                "via": "element_id_coords",
+                                "element_id": eid,
+                                "norm_xy": [vx, vy],
+                                "button": button,
+                                "double": is_double
+                            }));
                         }
                     }
                     if let Some(&(x, y)) = element_centers.get(eid) {
@@ -661,7 +717,14 @@ mod win_main {
                             thread::sleep(Duration::from_millis(45));
                             win32::click_normalized(hwnd, vx, vy, right)?;
                         }
-                        return Ok(());
+                        return Ok(json!({
+                            "via": "element_center",
+                            "element_id": eid,
+                            "target": target,
+                            "norm_xy": [(vx * 10.0).round() / 10.0, (vy * 10.0).round() / 10.0],
+                            "button": button,
+                            "double": is_double
+                        }));
                     }
                     if let (Some(x), Some(y)) = (
                         args.get("x").and_then(|v| v.as_f64()),
@@ -673,11 +736,17 @@ mod win_main {
                             thread::sleep(Duration::from_millis(45));
                             win32::click_normalized(hwnd, vx, vy, right)?;
                         }
-                        return Ok(());
+                        return Ok(json!({
+                            "via": "fallback_norm_xy",
+                            "element_id": eid,
+                            "norm_xy": [vx, vy],
+                            "button": button,
+                            "double": is_double
+                        }));
                     }
                     return Err(format!(
-                    "element_id '{eid}' not in current UIA tree; pass normalized (x,y) coordinates"
-                ));
+                        "element_id '{eid}' not in current UIA tree; pass normalized (x,y) coordinates"
+                    ));
                 }
                 if let (Some(x), Some(y)) = (
                     args.get("x").and_then(|v| v.as_f64()),
@@ -689,7 +758,12 @@ mod win_main {
                         thread::sleep(Duration::from_millis(45));
                         win32::click_normalized(hwnd, vx, vy, right)?;
                     }
-                    return Ok(());
+                    return Ok(json!({
+                        "via": "norm_xy",
+                        "norm_xy": [vx, vy],
+                        "button": button,
+                        "double": is_double
+                    }));
                 }
                 Err("click requires element_id or (x,y)".to_string())
             }
@@ -700,10 +774,15 @@ mod win_main {
                     .and_then(|v| v.as_str())
                 {
                     let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let text_len = txt.chars().count();
                     if (clear || tool.eq_ignore_ascii_case("set_value"))
                         && win32::uia_set_value_focused(txt).is_ok()
                     {
-                        return Ok(());
+                        return Ok(json!({
+                            "via": "uia_set_value",
+                            "clear": clear,
+                            "text_len": text_len
+                        }));
                     }
                     if clear {
                         let _ = win32::press_key_combo(hwnd, &["ctrl".to_string()], "a");
@@ -711,7 +790,12 @@ mod win_main {
                         let _ = win32::press_key_combo(hwnd, &[], "backspace");
                         thread::sleep(Duration::from_millis(40));
                     }
-                    win32::type_unicode_text(hwnd, txt)
+                    win32::type_unicode_text(hwnd, txt)?;
+                    Ok(json!({
+                        "via": "send_input",
+                        "clear": clear,
+                        "text_len": text_len
+                    }))
                 } else {
                     Err("type_text requires 'text' or 'value'".to_string())
                 }
@@ -732,7 +816,9 @@ mod win_main {
                     .or_else(|| args.get("keys"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                win32::press_key_combo(hwnd, &mods, key)
+                let hotkey = normalize_hotkey(&mods, key);
+                win32::press_key_combo(hwnd, &mods, key)?;
+                Ok(json!({"hotkey": hotkey}))
             }
             "scroll" => {
                 let delta = args
@@ -746,15 +832,20 @@ mod win_main {
                 if let (Some(xv), Some(yv)) = (x, y) {
                     validate_norm_coords(xv, yv)?;
                 }
-                win32::scroll_wheel(hwnd, delta, x, y)
+                win32::scroll_wheel(hwnd, delta, x, y)?;
+                Ok(json!({
+                    "delta": delta,
+                    "norm_xy": x.zip(y).map(|(xv, yv)| [xv, yv])
+                }))
             }
             "restore_window" => {
                 win32::restore_and_focus(hwnd);
-                Ok(())
+                Ok(json!({}))
             }
             "open_url" => {
                 if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
-                    win32::open_url_in_browser(hwnd, url)
+                    win32::open_url_in_browser(hwnd, url)?;
+                    Ok(json!({"url": redact_text(url)}))
                 } else {
                     Err("open_url requires 'url'".to_string())
                 }
@@ -770,7 +861,7 @@ mod win_main {
                     default_wait_s.clamp(0.1, 10.0)
                 };
                 thread::sleep(Duration::from_secs_f64(secs));
-                Ok(())
+                Ok(json!({"seconds": secs}))
             }
             other => Err(format!("unknown tool '{other}'")),
         }

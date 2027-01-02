@@ -28,6 +28,8 @@ Author-measured on Windows 11 (`x86_64`) via `cua-w bench` (`v0.1.4+`, `IUIAutom
 
 **Strict OpenAI / Gemini API compatibility (`v0.1.8`):** `efficiency.cache_prompt` now defaults to `false` (opt-in for `llama-server` / backends supporting the non-standard `cache_prompt` field) so strict OpenAI-compatible gateways (such as Google Gemini) never reject requests with HTTP `400 Unknown name "cache_prompt"`, while still preserving automatic prefix KV caching via the invariant `system` + static prefix layout; if `cache_prompt: true` is explicitly set and rejected with HTTP `400` mentioning `cache_prompt`, `cua-w` automatically strips the field and retries once.
 
+**Action-audit traces & visible-only safety stops (`v0.1.9`):** `safety_stop_keywords` now scans only visible on-screen UIA elements (`[eN]` with bounding boxes, excluding background browser `TabItem` entries) using ASCII word-boundary matching and logs the exact `matched_line` when triggered; `trace.jsonl` now records redacted `thought`, `changed_ratio`, active `window`, sanitized `args`, and resolved execution metadata (`element_id`, UIA `target` label, `norm_xy`, `screen_xy`, normalized `hotkey`, `via`) for every step without inflating prompt history tokens.
+
 Reproduce on your own Windows machine with the built-in benchmark subcommand (e.g., against Edge or built-in Notepad):
 
 ```powershell
